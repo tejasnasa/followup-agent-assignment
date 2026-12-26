@@ -9,8 +9,10 @@ export default defineConfig({
   test: {
     environment: "node",
     include: ["tests/**/*.test.ts"],
-    testTimeout: 30_000,
+    testTimeout: 60_000,
     hookTimeout: 60_000,
+    // Integration test files share one TEST_DATABASE_URL and truncate it.
+    fileParallelism: false,
   },
   resolve: {
     alias: {

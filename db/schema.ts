@@ -63,6 +63,12 @@ export const invoices = pgTable(
     chaseStartedAt: timestamp("chase_started_at", { withTimezone: true, mode: "date" }),
     attachedAt: timestamp("attached_at", { withTimezone: true, mode: "date" }),
     closedNote: text("closed_note"),
+    /**
+     * Set by a workspace "resume chasing" action. The scheduler sends the next
+     * unsent step immediately, or — if every step was already sent — a fresh
+     * final notice after a short delay. Cleared once that send happens.
+     */
+    resumeRequestedAt: timestamp("resume_requested_at", { withTimezone: true, mode: "date" }),
     createdAt: createdAt(),
   },
   (t) => [
@@ -254,11 +260,18 @@ export const runs = pgTable(
       .defaultNow(),
     /** Virtual seconds per real second, e.g. 2880 = one virtual day per 30s. */
     timeScale: doublePrecision("time_scale").notNull(),
+    /**
+     * Added to the virtual clock when the admin fast-forwards or changes
+     * time_scale, so the virtual clock never jumps unexpectedly on a speed change.
+     */
+    virtualOffsetSeconds: doublePrecision("virtual_offset_seconds").notNull().default(0),
     status: text("status").$type<RunStatus>().notNull().default("active"),
     createdAt: createdAt(),
   },
   (t) => [
-    index("runs_status_idx").on(t.status),
+    uniqueIndex("runs_single_active_uq")
+      .on(t.status)
+      .where(sql`status = 'active'`),
     check("runs_status_ck", oneOf("status", RUN_STATUSES)),
     check("runs_time_scale_positive_ck", sql`time_scale > 0`),
   ],

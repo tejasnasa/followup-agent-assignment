@@ -1,9 +1,21 @@
-import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
+import type { ExtractTablesWithRelations } from "drizzle-orm";
+import { drizzle, type NodePgDatabase, type NodePgQueryResultHKT } from "drizzle-orm/node-postgres";
+import type { PgTransaction } from "drizzle-orm/pg-core";
 import { Pool } from "pg";
 
 import * as schema from "./schema";
 
 export type Database = NodePgDatabase<typeof schema>;
+
+/** A Drizzle transaction on the node-postgres driver (used inside `db.transaction`). */
+export type DbTransaction = PgTransaction<
+  NodePgQueryResultHKT,
+  typeof schema,
+  ExtractTablesWithRelations<typeof schema>
+>;
+
+/** Anything that can run queries: the pool-backed db or an open transaction. */
+export type DbExecutor = Database | DbTransaction;
 
 const globalForDb = globalThis as typeof globalThis & {
   __followupPool?: Pool;
