@@ -1,8 +1,8 @@
 import { ImapFlow } from "imapflow";
 
 import type { Database } from "../../db";
+import { ingestAndClassifyReply } from "../classify/pipeline";
 import { getImapConfigFromEnv, type ImapConfig } from "./config";
-import { ingestInboundMessage } from "./ingest";
 import { parseRawInboundEmail } from "./parse";
 
 export interface FetchedImapMessage {
@@ -27,6 +27,10 @@ export interface PollImapOptions {
   /** Explicit business timestamp for tests. */
   receivedAt?: Date | string;
   fetcherFactory?: ImapFetcherFactory;
+  /** Injectable Phase 5 classifier for tests. */
+  classifier?: import("../classify/types").ReplyClassifier;
+  /** Set false to ingest/match only. */
+  classify?: boolean;
 }
 
 export interface PollImapResult {
@@ -37,6 +41,8 @@ export interface PollImapResult {
   matched: number;
   needsClassifier: number;
   unmatched: number;
+  classified: number;
+  needsReview: number;
   markedSeen: number;
   fetchedUids: number[];
   ingestedReplyIds: number[];
@@ -52,6 +58,8 @@ function emptyPollResult(status: PollImapResult["status"]): PollImapResult {
     matched: 0,
     needsClassifier: 0,
     unmatched: 0,
+    classified: 0,
+    needsReview: 0,
     markedSeen: 0,
     fetchedUids: [],
     ingestedReplyIds: [],
@@ -178,9 +186,11 @@ export async function pollImapInbox(
           uid: message.uid,
           source: "imap",
         });
-        const ingested = await ingestInboundMessage(db, parsed, {
+        const ingested = await ingestAndClassifyReply(db, parsed, {
           realNow,
           receivedAt: options.receivedAt,
+          classifier: options.classifier,
+          classify: options.classify,
         });
         seenUids.push(message.uid);
         if (ingested.status === "duplicate") {
@@ -191,6 +201,10 @@ export async function pollImapInbox(
           if (ingested.matchStatus === "matched") result.matched += 1;
           else if (ingested.matchStatus === "needs_classifier") result.needsClassifier += 1;
           else if (ingested.matchStatus === "unmatched") result.unmatched += 1;
+        }
+        if (ingested.classification?.created) {
+          result.classified += 1;
+          if (ingested.classification.classification.needsReview) result.needsReview += 1;
         }
       } catch (error) {
         result.errors.push({ uid: message.uid, message: errorMessage(error) });

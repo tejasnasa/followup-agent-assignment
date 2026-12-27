@@ -1,6 +1,7 @@
 import { sql } from "drizzle-orm";
 import {
   bigint,
+  boolean,
   check,
   date,
   doublePrecision,
@@ -238,6 +239,8 @@ export const replyAnalysis = pgTable(
     promisedDateRaw: text("promised_date_raw"),
     /** Resolved deterministically from promised_date_raw, in IST. */
     promisedDate: date("promised_date", { mode: "string" }),
+    /** True when the promise is a vague window (mid-month, this/next week). */
+    promisedDateApproximate: boolean("promised_date_approximate").notNull().default(false),
     promisedAmountInr: bigint("promised_amount_inr", { mode: "number" }),
     paidClaimedAmountInr: bigint("paid_claimed_amount_inr", { mode: "number" }),
     /** Invoice numbers the reply was matched to. */
@@ -246,6 +249,13 @@ export const replyAnalysis = pgTable(
       .notNull()
       .default(sql`'[]'::jsonb`),
     reasonText: text("reason_text"),
+    secondarySignalsJson: jsonb("secondary_signals_json")
+      .$type<string[]>()
+      .notNull()
+      .default(sql`'[]'::jsonb`),
+    quotedEvidence: text("quoted_evidence"),
+    /** Low-confidence / schema / provider fallback: flag for human review. */
+    needsReview: boolean("needs_review").notNull().default(false),
     modelRawJson: jsonb("model_raw_json").$type<unknown>(),
     createdAt: createdAt(),
   },

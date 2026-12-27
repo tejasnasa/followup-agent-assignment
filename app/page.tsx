@@ -8,9 +8,11 @@ import {
   emailMessages,
   invoices,
   playbookSteps,
+  replyAnalysis,
   replyMatches,
 } from "@/db/schema";
 import { DAY_MS, virtualNow as computeVirtualNow } from "@/lib/clock";
+import { classifyPendingReplies } from "@/lib/classify";
 import { INVOICE_STATUSES, type InvoiceStatus } from "@/lib/domain";
 import { getInboundTransport, pollImapInbox } from "@/lib/inbound";
 import { getActiveRun } from "@/lib/scheduler/run";
@@ -35,6 +37,23 @@ interface ReplyMatchSnapshot {
   basis: string;
 }
 
+interface ReplyClassificationSnapshot {
+  classification: string;
+  confidence: number;
+  targetInvoices: string[];
+  promisedDateRaw: string | null;
+  promisedDate: string | null;
+  promisedDateApproximate: boolean;
+  promisedDatePast: boolean;
+  promisedAmountInr: number | null;
+  paidClaimAmountInr: number | null;
+  reasonText: string;
+  secondarySignals: string[];
+  quotedEvidence: string;
+  needsReview: boolean;
+  fallback: string;
+}
+
 interface InboundReplySnapshot {
   id: number;
   receivedAt: string;
@@ -47,6 +66,7 @@ interface InboundReplySnapshot {
   matchBasis: string;
   matchReason: string;
   matches: ReplyMatchSnapshot[];
+  classification: ReplyClassificationSnapshot | null;
 }
 
 interface Snapshot {
@@ -56,6 +76,8 @@ interface Snapshot {
   attentionCount: number;
   emailCount: number;
   inboundCount: number;
+  classifiedReplyCount: number;
+  needsReviewCount: number;
   unmatchedReplyCount: number;
   needsClassifierCount: number;
   activityCount: number;
@@ -90,6 +112,8 @@ async function loadSnapshot(): Promise<
       recentRows,
       outboundRows,
       inboundRowsCount,
+      classifiedRows,
+      needsReviewRows,
       unmatchedRows,
       needsClassifierRows,
       activityRows,
@@ -138,6 +162,11 @@ async function loadSnapshot(): Promise<
         .select({ value: count() })
         .from(emailMessages)
         .where(eq(emailMessages.direction, "in")),
+      db.select({ value: count() }).from(replyAnalysis),
+      db
+        .select({ value: count() })
+        .from(replyAnalysis)
+        .where(eq(replyAnalysis.needsReview, true)),
       db
         .select({ value: count() })
         .from(emailMessages)
@@ -226,6 +255,44 @@ async function loadSnapshot(): Promise<
       matchesByReply.set(row.replyId, list);
     }
 
+    const analysisRows =
+      recentInboundIds.length > 0
+        ? await db
+            .select()
+            .from(replyAnalysis)
+            .where(inArray(replyAnalysis.replyId, recentInboundIds))
+        : [];
+    const analysisByReply = new Map<number, ReplyClassificationSnapshot>();
+    for (const row of analysisRows) {
+      const meta =
+        typeof row.modelRawJson === "object" && row.modelRawJson !== null
+          ? ((row.modelRawJson as Record<string, unknown>)._meta as
+              | Record<string, unknown>
+              | undefined)
+          : undefined;
+      const resolvedMeta =
+        meta && typeof meta.resolvedDate === "object" && meta.resolvedDate !== null
+          ? (meta.resolvedDate as Record<string, unknown>)
+          : undefined;
+      analysisByReply.set(row.replyId, {
+        classification: row.classification,
+        confidence: row.confidence,
+        targetInvoices: row.matchedInvoicesJson ?? [],
+        promisedDateRaw: row.promisedDateRaw,
+        promisedDate: row.promisedDate,
+        promisedDateApproximate: row.promisedDateApproximate,
+        promisedDatePast: resolvedMeta?.isPast === true,
+        promisedAmountInr: row.promisedAmountInr,
+        paidClaimAmountInr: row.paidClaimedAmountInr,
+        reasonText: row.reasonText ?? "",
+        secondarySignals: row.secondarySignalsJson ?? [],
+        quotedEvidence: row.quotedEvidence ?? "",
+        needsReview: row.needsReview,
+        fallback:
+          meta && typeof meta.fallback === "string" ? meta.fallback : "none",
+      });
+    }
+
     return {
       ok: true,
       data: {
@@ -235,6 +302,8 @@ async function loadSnapshot(): Promise<
         attentionCount,
         emailCount: Number(outboundRows[0]?.value ?? 0),
         inboundCount: Number(inboundRowsCount[0]?.value ?? 0),
+        classifiedReplyCount: Number(classifiedRows[0]?.value ?? 0),
+        needsReviewCount: Number(needsReviewRows[0]?.value ?? 0),
         unmatchedReplyCount: Number(unmatchedRows[0]?.value ?? 0),
         needsClassifierCount: Number(needsClassifierRows[0]?.value ?? 0),
         activityCount: Number(activityRows[0]?.value ?? 0),
@@ -252,6 +321,7 @@ async function loadSnapshot(): Promise<
           matchBasis: row.matchBasis ?? "",
           matchReason: row.matchReason ?? "",
           matches: matchesByReply.get(row.id) ?? [],
+          classification: analysisByReply.get(row.id) ?? null,
         })),
         recentActivity: recentRows.map((row) => {
           const metadata =
@@ -333,6 +403,11 @@ export default async function Page() {
         } catch (error) {
           console.error("Page-visit IMAP poll failed:", error);
         }
+        try {
+          await classifyPendingReplies(getDb(), { limit: 5 });
+        } catch (error) {
+          console.error("Page-visit pending classification failed:", error);
+        }
       }
     } catch (error) {
       console.error("Page-visit tick failed:", error);
@@ -344,19 +419,20 @@ export default async function Page() {
       <header className="flex flex-col gap-3">
         <div className="flex items-center gap-3 font-mono text-xs tracking-widest text-muted-foreground uppercase">
           <span className="inline-block size-2 bg-primary" />
-          Follow-up Agent · Phase 4 inbound ingestion &amp; matching
+          Follow-up Agent · Phase 5 reply classification &amp; extraction
         </div>
         <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance">
-          Replies land in one pipeline, with invoice matching and safe unmatched review.
+          Every reply is matched, classified once, and handed over when it needs a human.
         </h1>
         <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
           IMAP polls unseen mail on the same 10s tick heartbeat (set{" "}
           <code className="font-mono">INBOUND_TRANSPORT=imap</code>); the simulator accepts replies
           through <code className="font-mono">POST /api/sim/reply</code> or{" "}
-          <code className="font-mono">npm run sim:reply</code>. Matching checks threading headers,
-          then invoice numbers, then the sender&apos;s open invoices; unmatched replies stay
-          visible below for a human. Classification and the full workspace UI arrive in Phases
-          5–7.
+          <code className="font-mono">npm run sim:reply</code>. One Zod-validated DeepSeek JSON
+          call classifies each reply as promise, dispute, paid or other, extracts dates/amounts,
+          and resolves promised dates deterministically in IST; low-confidence or failed
+          classifications are flagged for review. State transitions and workspace actions arrive in
+          Phases 6–7.
         </p>
       </header>
 
@@ -386,7 +462,7 @@ export default async function Page() {
             <Stat
               label="Replies in"
               value={snapshot.data.inboundCount}
-              hint={`${snapshot.data.unmatchedReplyCount} unmatched · ${snapshot.data.needsClassifierCount} need classifier`}
+              hint={`${snapshot.data.classifiedReplyCount} classified · ${snapshot.data.needsReviewCount} need review · ${snapshot.data.unmatchedReplyCount} unmatched`}
             />
           </section>
 
@@ -528,8 +604,8 @@ export default async function Page() {
                 Inbound replies · latest {snapshot.data.recentReplies.length}
               </h2>
               <span className="font-mono text-xs text-muted-foreground">
-                {snapshot.data.inboundCount} received · {snapshot.data.unmatchedReplyCount} unmatched ·{" "}
-                {snapshot.data.needsClassifierCount} need classifier
+                {snapshot.data.inboundCount} received · {snapshot.data.classifiedReplyCount} classified ·{" "}
+                {snapshot.data.needsReviewCount} need review · {snapshot.data.unmatchedReplyCount} unmatched
               </span>
             </div>
             {snapshot.data.recentReplies.length === 0 ? (
@@ -549,6 +625,7 @@ export default async function Page() {
                       <th className="px-4 py-3 font-medium">From</th>
                       <th className="px-4 py-3 font-medium">Reply</th>
                       <th className="px-4 py-3 font-medium">Match</th>
+                      <th className="px-4 py-3 font-medium">Classification</th>
                       <th className="px-4 py-3 font-medium">Linked invoices · reason</th>
                     </tr>
                   </thead>
@@ -593,6 +670,63 @@ export default async function Page() {
                             <div className="mt-1 font-mono text-[11px] text-muted-foreground">
                               {reply.matchBasis || "no basis"}
                             </div>
+                          </td>
+                          <td className="max-w-72 px-4 py-3">
+                            {reply.classification ? (
+                              <>
+                                <span
+                                  className={`inline-block border px-1.5 py-0.5 font-mono text-xs uppercase ${
+                                    reply.classification.needsReview
+                                      ? "border-destructive/50 text-destructive"
+                                      : "border-border"
+                                  }`}
+                                >
+                                  {reply.classification.classification}
+                                </span>
+                                <span className="ml-2 font-mono text-[11px] text-muted-foreground">
+                                  {Math.round(reply.classification.confidence * 100)}% confidence
+                                </span>
+                                {reply.classification.needsReview ? (
+                                  <div className="mt-1 font-mono text-[11px] text-destructive">
+                                    needs human review ({reply.classification.fallback})
+                                  </div>
+                                ) : null}
+                                {reply.classification.promisedDate ? (
+                                  <div className="mt-1 font-mono text-xs">
+                                    promised {reply.classification.promisedDate}
+                                    {reply.classification.promisedDateApproximate ? " (approx)" : ""}
+                                    {reply.classification.promisedDatePast ? " · PAST" : ""}
+                                    {reply.classification.promisedAmountInr !== null
+                                      ? ` · ₹${reply.classification.promisedAmountInr.toLocaleString("en-IN")}`
+                                      : ""}
+                                  </div>
+                                ) : null}
+                                {reply.classification.promisedDateRaw &&
+                                !reply.classification.promisedDate ? (
+                                  <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                                    raw date: {reply.classification.promisedDateRaw}
+                                  </div>
+                                ) : null}
+                                {reply.classification.paidClaimAmountInr !== null ? (
+                                  <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                                    claims paid ₹
+                                    {reply.classification.paidClaimAmountInr.toLocaleString("en-IN")}
+                                  </div>
+                                ) : null}
+                                <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                                  {reply.classification.reasonText}
+                                </p>
+                                {reply.classification.secondarySignals.length > 0 ? (
+                                  <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                                    {reply.classification.secondarySignals.join(" · ")}
+                                  </div>
+                                ) : null}
+                              </>
+                            ) : (
+                              <span className="font-mono text-xs text-muted-foreground">
+                                pending classification
+                              </span>
+                            )}
                           </td>
                           <td className="max-w-80 px-4 py-3">
                             {reply.matches.length > 0 ? (
@@ -676,7 +810,10 @@ export default async function Page() {
       <footer className="mt-auto border-t border-border pt-5 text-xs leading-relaxed text-muted-foreground">
         Outbound mail uses <code className="font-mono">MAIL_TRANSPORT</code> (simulated outbox or
         SMTP); inbound replies use <code className="font-mono">INBOUND_TRANSPORT</code> (simulator
-        injection or IMAP). Until <code className="font-mono">TEST_INBOX</code> or{" "}
+        injection or IMAP); classification uses <code className="font-mono">DEEPSEEK_API_KEY</code>{" "}
+        and <code className="font-mono">DEEPSEEK_MODEL</code> (
+        <code className="font-mono">npm run eval</code> runs the 41-reply benchmark with a $0.50 hard
+        cap). Until <code className="font-mono">TEST_INBOX</code> or{" "}
         <code className="font-mono">data/inboxes.csv</code> is configured, seed uses reserved{" "}
         <code className="font-mono">.invalid</code> addresses so nothing can reach
         example.com.

@@ -8,10 +8,10 @@ config({ path: path.join(root, ".env.local"), quiet: true });
 config({ path: path.join(root, ".env"), quiet: true });
 
 const { getDb, getPool } = await import("../db/index");
+const { ingestAndClassifyReply } = await import("../lib/classify");
 const { loadSeedPlanFromFixtures } = await import("../lib/fixtures");
 const {
   buildSampleReplyMessage,
-  ingestInboundMessage,
   parseSampleReplies,
   parseSimReplyInput,
 } = await import("../lib/inbound");
@@ -62,7 +62,7 @@ async function main(): Promise<void> {
       const fixture = fixtures.find((item) => item.number === number);
       if (!fixture) throw new Error(`Sample reply #${number} was not found`);
       const input = await parseSimReplyInput(buildSampleReplyMessage(fixture, plan));
-      results.push(await ingestInboundMessage(db, input));
+      results.push(await ingestAndClassifyReply(db, input));
     }
   } else {
     let payload: Record<string, unknown>;
@@ -101,7 +101,7 @@ async function main(): Promise<void> {
       }
     }
     const input = await parseSimReplyInput(payload);
-    results.push(await ingestInboundMessage(db, input));
+    results.push(await ingestAndClassifyReply(db, input));
   }
 
   console.log(JSON.stringify(results.length === 1 ? results[0] : results, null, 2));

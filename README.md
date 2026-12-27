@@ -53,13 +53,13 @@ A deep dive into your submission. We'll run it together, and you'll walk us thro
 
 ## Implementation status
 
-**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler), 3 (outbound email) and 4 (inbound reply ingestion + matching) are complete.** Reply classification, workspace actions and the full workspace UI arrive in Phases 5–7 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail. Inbound replies default to the simulator (`INBOUND_TRANSPORT=sim`); set `INBOUND_TRANSPORT=imap` to poll a real mailbox.
+**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler), 3 (outbound email), 4 (inbound reply ingestion + matching) and 5 (reply classification + extraction + eval harness) are complete.** Workspace actions and the full workspace UI arrive in Phases 6–7 and deployment in Phase 9 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail. Inbound replies default to the simulator (`INBOUND_TRANSPORT=sim`); set `INBOUND_TRANSPORT=imap` to poll a real mailbox. Classification needs `DEEPSEEK_API_KEY`; without it replies are still ingested/matched and stored as `other` + `needs_review` (see Phase 5 below).
 
 What is in place:
 
 - Next.js 16 (App Router) + shadcn/ui scaffold, TypeScript, Tailwind.
 - Neon Postgres project provisioned through Vercel and linked to the Vercel project `followup-agent` (free plan). `vercel env pull` writes `DATABASE_URL` and `DATABASE_URL_UNPOOLED` into `.env.local`; `.env.example` lists every variable used across the plan.
-- `db/schema.ts` + generated SQL migrations in `drizzle/` for all eight tables: the seven core tables `invoices`, `playbook_steps`, `email_messages`, `reply_analysis`, `promise_schedule`, `activity_log`, `runs`, plus the Phase 4 `reply_matches` join table so one inbound reply can link to one or many invoices. Statuses/reasons/directions/match outcomes are TypeScript constants in `lib/domain.ts`, backed by Postgres `CHECK` constraints; indexes, foreign keys and amount/date checks are in the migrations too. `0001_phase2_scheduler.sql` adds `runs.virtual_offset_seconds`, `invoices.resume_requested_at` and a partial unique index allowing only one active run. `0002_*.sql` makes `email_messages.invoice_id` nullable for inbound mail and adds `source`, `uid`, `raw_message`, `match_status`, `match_basis`, `match_reason` and a partial unique index on `(source, uid)`.
+- `db/schema.ts` + generated SQL migrations in `drizzle/` for all eight tables: the seven core tables `invoices`, `playbook_steps`, `email_messages`, `reply_analysis`, `promise_schedule`, `activity_log`, `runs`, plus the Phase 4 `reply_matches` join table so one inbound reply can link to one or many invoices. Statuses/reasons/directions/match outcomes are TypeScript constants in `lib/domain.ts`, backed by Postgres `CHECK` constraints; indexes, foreign keys and amount/date checks are in the migrations too. `0001_phase2_scheduler.sql` adds `runs.virtual_offset_seconds`, `invoices.resume_requested_at` and a partial unique index allowing only one active run. `0002_*.sql` makes `email_messages.invoice_id` nullable for inbound mail and adds `source`, `uid`, `raw_message`, `match_status`, `match_basis`, `match_reason` and a partial unique index on `(source, uid)`. `0003_*.sql` adds Phase 5 `reply_analysis` columns `promised_date_approximate`, `secondary_signals_json`, `quoted_evidence` and `needs_review`.
 - `data/` holds the read-only fixtures (moved from the repo root): `invoices.csv`, `playbook.json`, `sample_replies.md`, plus `inboxes.example.csv`.
 - Seed pipeline (`lib/seed-plan.ts` pure + `scripts/seed.ts` CLI): validates the CSV/JSON, replaces every placeholder email with a test address, and resets + inserts everything in one transaction. Re-running is idempotent.
 - Phase 2 scheduler: one virtual clock (`lib/clock.ts`), template rendering with Indian INR grouping (`lib/template.ts`), idempotent serialized tick (`lib/scheduler/tick.ts`), admin run controls (`lib/scheduler/run.ts`), API routes (`/api/tick`, `/api/admin/*`) and a readiness/control page at `/` with a 10s heartbeat while a run is active.
@@ -74,8 +74,14 @@ What is in place:
   - **Multi-invoice replies** (#11 `INV-109/110/111`, #32 `INV-132/133/134`) create one inbound row plus one `reply_matches` row per invoice. Unknown/new senders (#15) can match through thread headers/quoted context, are logged with `senderKnown: false`, and never change `invoices.contact_email`.
   - Every ingest logs one `reply_received` activity with the outcome and links; unmatched replies are explicitly logged and shown in the `/` Inbound replies table (with match status/basis/reason) for a human.
   - Shared `lib/message-id.ts` helpers normalise Message-IDs, addresses, invoice numbers and quoted text; `mailparser` parses real RFC822/MIME messages.
-- Tests: 72 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP, Phase 4 helpers/parser/matcher + all 41 sample-reply fixtures) and 13 destructive Postgres integration tests (2 seed + 6 scheduler + 5 Phase 4 ingestion/IMAP-poller; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; the IMAP poller is tested through an injectable fetcher seam.
-- Dependencies: `pg` + Drizzle, `nodemailer`, `imapflow`, `mailparser`, `zod`, `vitest`; `openai` is installed for Phase 5 classification.
+- Phase 5 reply classification (`lib/classify/`):
+  - One DeepSeek JSON-mode call per reply through the `openai` SDK (``DEEPSEEK_MODEL=deepseek-flash` by default, `thinking` disabled), validated with a strict Zod schema and normalized to `classification`, `confidence`, `target_invoices`, `promised_date_raw`, `promised_amount_inr`, `paid_claim_amount_inr`, `reason_text`, `secondary_signals` and `quoted_evidence`.
+  - Deterministic IST date resolution (`lib/classify/dates.ts`) stores raw text + resolved date + approximate flag; past dates flag immediate alert (sample #36 `24th December` → `2026-12-24`, past).
+  - Low-confidence or schema failures retry once, then fall back to `other` + `needs_review` with a visible note; same safe fallback on provider/config failure. Token usage and estimated USD cost (current DeepSeek flash peak/off-peak pricing, including cache-hit/miss input) are recorded on every result in `reply_analysis.model_raw_json._meta` and the `reply_classified` activity metadata.
+  - Shared `ingestAndClassifyReply` is used by the simulator endpoint, CLI and IMAP poller; `/api/tick` and page visits also sweep up bounded unclassified replies. One `reply_classified` activity is logged per new analysis; duplicate delivery/model retry does not re-log.
+  - `tests/replies.expected.json` hand-labels all 41 sample replies and `npm run eval` scores classification (gate ≥95%), target invoices (gate 100%), dates/amounts/signals, tokens and cost with a hard **$0.50** cap. `npm run eval -- --dry-run` validates all fixtures, labels and dates without spending money or needing a key; the live benchmark run itself requires `DEEPSEEK_API_KEY`.
+- Tests: 122 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP, Phase 4 helpers/parser/matcher + all 41 sample-reply fixtures, Phase 5 schema/prompt/cost/classifier fallbacks/eval scoring + dates) and 15 destructive Postgres integration tests (2 seed + 6 scheduler + 5 Phase 4 ingestion/IMAP-poller + 2 Phase 5 classification persistence/pending sweep; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; the IMAP poller and evaluator/classifier are tested through injectable client/fetcher seams.
+- Dependencies: `pg` + Drizzle, `nodemailer`, `imapflow`, `mailparser`, `openai`, `zod`, `vitest`; `openai` powers Phase 5 DeepSeek classification.
 
 ### Run it locally
 
@@ -147,7 +153,7 @@ Each `/api/admin/*` and tick takes the same advisory lock, so admin actions cann
 
 **Demo at default 2880×** (1 virtual day = 30 real seconds): click **Start run** (or `POST /api/admin/start` then `/api/tick`) → day-0 reminders go out immediately; click **+3d** → day-3 follow-ups; **+4d** → day-7 final notices; **+1d** → all 43 invoices are handed over as `no_reply` (24h grace elapsed). 129 outbound emails total, in about 4 minutes of real time if you let the 10s heartbeat run untouched, or in seconds with the fast-forward buttons. **Reset run** returns to a clean seeded state.
 
-At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). Reply classification, workspace actions/views and Vercel cron deployment remain for Phases 5–9.
+At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). Reply classification and its eval harness are in Phase 5 below; workspace actions/views and Vercel cron deployment remain for Phases 6–9.
 
 ### Phase 3: outbound email, threading and retries
 
@@ -223,7 +229,37 @@ or raw RFC822 in `raw` / `rawMessage` (same parser as IMAP). It returns the stor
 
 **Unknown/new sender safety.** Sample #15 comes from a new AP address not on file. It matches `INV-115` via thread/quoted context, logs `senderKnown: false` with a summary noting the contact on file is unchanged, and ingestion never updates `invoices.contact_email`. Only a human action in the Phase 6 workspace should change customer records.
 
-**Unmatched workspace view.** The `/` page now shows an **Inbound replies** section with recent replies, source/UID, sender, subject/body, match status/basis and linked invoices (matched or candidate) or an explicit unmatched notice with the reason. Unmatched and `needs_classifier` counts also appear in the top stats. No live IMAP mailbox was available during development (Ethereal captures outbound previews only, not inbound replies), so the IMAP path is covered by parser/unit tests, the injectable-fetcher integration test, and live simulator injection; a real mailbox requires setting the `IMAP_*` variables above and a test inbox with IMAP access.
+**Unmatched workspace view.** The `/` page shows an **Inbound replies** section with recent replies, source/UID, sender, subject/body, match status/basis and linked invoices (matched or candidate) or an explicit unmatched notice with the reason, plus each reply's classification, confidence, dates/amounts and review flag. Unmatched and `needs_classifier` counts also appear in the top stats. No live IMAP mailbox was available during development (Ethereal captures outbound previews only, not inbound replies), so the IMAP path is covered by parser/unit tests, the injectable-fetcher integration test, and live simulator injection; a real mailbox requires setting the `IMAP_*` variables above and a test inbox with IMAP access.
+
+### Phase 5: reply classification, extraction and evaluation
+
+Classification runs automatically after ingest/matching in `POST /api/sim/reply`, `npm run sim:reply`, the IMAP poller, and via the bounded pending sweep in `/api/tick` and page visits. Configure in `.env.local` / deployment:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `DEEPSEEK_API_KEY` | required for live classification | DeepSeek API key (OpenAI-compatible endpoint) |
+| `DEEPSEEK_MODEL` | `deepseek-flash` | Current DeepSeek flash model (legacy `deepseek-chat` retired/redirected) |
+| `DEEPSEEK_BASE_URL` | `https://api.deepseek.com` | OpenAI-format base URL |
+| `CLASSIFIER_CONFIDENCE_THRESHOLD` | `0.6` | Below this: retry once, then `other` + needs review |
+| `CLASSIFIER_MAX_TOKENS` | `700` | Output cap (JSON classification is small; thinking disabled) |
+| `CLASSIFIER_TIMEOUT_MS` | `30000` | Per-request timeout |
+| `EVAL_BUDGET_USD` | `0.5` | `npm run eval` hard cap in USD (values above `0.50` are clamped) |
+
+**One call per reply, validated.** `lib/classify/deepseek.ts` sends a system prompt (label definitions, partial/TDS/multi-invoice/conditional/contact-handoff rules, untrusted-data injection warning, few-shot examples) plus a JSON user payload with the reply and invoice context, using `response_format: { type: "json_object" }`, `temperature: 0`, and `thinking: { type: "disabled" }` (with SDK retries disabled so our retry count is exact). DeepSeek's output is parsed as JSON and validated by a strict Zod schema (`lib/classify/schema.ts`), which normalizes invoice numbers/signals and accepts Indian-formatted amount strings. Results and token/cost metadata are stored in `reply_analysis`.
+
+**Retry and safe fallback.** A schema failure, low-confidence answer or provider error gets **one** retry (a second model call, with a targeted retry instruction). If it still fails, or the confidence stays below the threshold, the reply is stored as `classification = other`, `needs_review = true`, a `Needs human review (...)` reason, and a `reply_classified` activity flagged for review; unmatched candidate invoices are not resolved by a fallback. If `DEEPSEEK_API_KEY` is missing, ingest/matching still succeeds and the reply falls back the same way, so no reply is lost.
+
+**Deterministic dates (`lib/classify/dates.ts`).** The model extracts only the raw phrase (e.g. `30th December`, `this Friday`, `kal tak`, `next week`, `month end`, `end of January`, `15 more days`, `mid-January`, `24th December`); code resolves it in IST relative to receipt time and stores raw + resolved date + approximate flag + past flag. Examples relative to the sample receipt date Fri 25 Dec 2026: `30th December` → 2026-12-30; `this Friday` → 2027-01-01; `5th Jan` → 2027-01-05; `kal tak` → 2026-12-26; `next week` → 2027-01-01 (approx); `month end` → 2026-12-31; `end of January` → 2027-01-31; `24th December` → 2026-12-24 (past → Phase 6 immediate alert). Unit tests cover every promised/date phrase in the sample replies.
+
+**Evaluation harness.** `tests/replies.expected.json` hand-labels all 41 replies (classification, target invoices, date raw/resolved/approximate/past, amounts, secondary signals). `scripts/eval.ts` builds cases from `data/sample_replies.md` + the fixture invoices and runs the real classifier, reporting per-case pass/fail, classification and target-invoice accuracy, date/amount/signal accuracy, token usage and estimated USD cost. It hard-stops before a call whose conservative per-reply reservation could exceed the cap (default and maximum **$0.50**). Pass gate: all 41 evaluated with classification ≥95% and target invoices 100%.
+
+```bash
+npm run eval -- --dry-run   # validates 41 fixtures/labels/dates; no key, no spend
+npm run eval                # live DeepSeek run; needs DEEPSEEK_API_KEY in .env.local
+npm run eval -- --model deepseek-flash --budget 0.50
+```
+
+Live evaluation with `DEEPSEEK_API_KEY` configured and `deepseek-flash` passed all 41 replies: classification 41/41 (100%, gate ≥95%), target invoices 41/41 (100%, gate 100%), promised dates 41/41, amounts 41/41, secondary signals 41/41. One primary model call per reply (no retries were needed); total tokens 195,626 prompt + 4,227 completion = 199,853; estimated cost **$0.005538** against the $0.50 cap.
 
 ### How seed replaces placeholder emails
 
@@ -240,7 +276,9 @@ Useful commands:
 | `npm run db:generate` | Generate a new Drizzle migration from `db/schema.ts` |
 | `npm run db:migrate` | Apply pending migrations (`drizzle-kit migrate`) |
 | `npm run db:seed` | Reset all app tables and load `data/` fixtures |
-| `npm run sim:reply -- --sample 1` | Inject a sample inbound reply through the simulator pipeline |
+| `npm run sim:reply -- --sample 1` | Inject a sample inbound reply through the simulator + classification pipeline |
+| `npm run eval -- --dry-run` | Validate all 41 eval fixtures/labels/dates without calling DeepSeek |
+| `npm run eval` | Run the live 41-reply DeepSeek benchmark (needs `DEEPSEEK_API_KEY`, hard cap $0.50) |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run lint` | ESLint |
 | `npm run build` | Production build |
