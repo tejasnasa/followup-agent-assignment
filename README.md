@@ -53,7 +53,7 @@ A deep dive into your submission. We'll run it together, and you'll walk us thro
 
 ## Implementation status
 
-**Phases 0 (scaffold/accounts), 1 (data model + seed) and 2 (virtual clock + scheduler) are complete.** Email transport, reply ingestion/classification and workspace actions/UI arrive in Phases 3–7 of `plan.md`. Outbound messages are currently rendered and stored in the simulated outbox (`email_messages`); nothing leaves the machine.
+**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler) and 3 (outbound email) are complete.** Inbound reply ingestion, classification and workspace actions/UI arrive in Phases 4–7 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail.
 
 What is in place:
 
@@ -63,7 +63,11 @@ What is in place:
 - `data/` holds the read-only fixtures (moved from the repo root): `invoices.csv`, `playbook.json`, `sample_replies.md`, plus `inboxes.example.csv`.
 - Seed pipeline (`lib/seed-plan.ts` pure + `scripts/seed.ts` CLI): validates the CSV/JSON, replaces every placeholder email with a test address, and resets + inserts everything in one transaction. Re-running is idempotent.
 - Phase 2 scheduler: one virtual clock (`lib/clock.ts`), template rendering with Indian INR grouping (`lib/template.ts`), idempotent serialized tick (`lib/scheduler/tick.ts`), admin run controls (`lib/scheduler/run.ts`), API routes (`/api/tick`, `/api/admin/*`) and a readiness/control page at `/` with a 10s heartbeat while a run is active.
-- Tests: 34 unit tests (seed plan, virtual clock, templates) and 7 destructive Postgres integration tests (2 seed + 5 scheduler; skipped unless `TEST_DATABASE_URL` is set).
+- Phase 3 outbound mail (`lib/mail/`): pluggable `MailAdapter` with two transports:
+  - `SimulatedMailAdapter` (`MAIL_TRANSPORT=sim`, default): no network; the scheduler writes rendered messages only to `email_messages`.
+  - `SmtpMailAdapter` (`MAIL_TRANSPORT=smtp`): real delivery through Nodemailer with pooled connections, explicit `Message-ID` / `In-Reply-To` / `References` headers, and the transport-returned `Message-ID` stored in `email_messages`.
+  - Deterministic Message-ID per `(invoice, step, attempt)`, subjects always keep the invoice number, and every successful send logs `email_sent`. Transient SMTP failures (4xx responses, connection/timeout/DNS errors) retry with exponential backoff (default 3 tries, 500 ms base; tunable with `SMTP_MAX_ATTEMPTS` / `SMTP_RETRY_BASE_MS`); permanent failures (5xx, auth) fail fast. A send that still fails leaves no outbound row — the step stays unsent — logs `email_failed`, and is retried on the next tick.
+- Tests: 44 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP) and 8 destructive Postgres integration tests (2 seed + 6 scheduler; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; scheduler failure/retry/threading behaviour is covered against Postgres.
 - Dependencies for later phases are already installed: `pg` + Drizzle, `openai`, `nodemailer`, `imapflow`, `zod`, `vitest`, `tsx`.
 
 ### Run it locally
@@ -115,7 +119,7 @@ virtualNow = startedAtReal + virtualOffsetSeconds + (realNow − startedAtReal) 
 - and can be called by cron on deploy (Phase 9).
 
 Each pass handles all due work in one transaction:
-1. **Send due steps** for `chasing` invoices with `attention_reason = null`: sends the first unsent playbook step once its virtual due time is reached, and catches up every overdue step if the clock was fast-forwarded. Emails are rendered from `playbook.json` (`{contact_name}`, `{invoice_no}`, `{amount_inr}` with Indian grouping like `4,49,460`, `{due_date}` as `30 Nov 2026 (2026-11-30)`) and written to the simulated outbox with deterministic Message-IDs (`<inv-101.step-1@followup.agent>`, retries `.r2`) and `In-Reply-To` / `References` headers threading each invoice's mail. Every send is logged as `email_sent`.
+1. **Send due steps** for `chasing` invoices with `attention_reason = null`: sends the first unsent playbook step once its virtual due time is reached, and catches up every overdue step if the clock was fast-forwarded. Emails are rendered from `playbook.json` (`{contact_name}`, `{invoice_no}`, `{amount_inr}` with Indian grouping like `4,49,460`, `{due_date}` as `30 Nov 2026 (2026-11-30)`) with deterministic Message-IDs (`<inv-101.step-1@followup.agent>`, retries `.r2`) and `In-Reply-To` / `References` headers threading each invoice's mail. Every successful send is logged as `email_sent`; failed sends are logged as `email_failed` and leave the step unsent for the next tick. Delivery goes through the configured `MailAdapter` (see Phase 3 below).
 2. **Promise check**: active `promise_schedule` rows with `alert_at <= virtualNow` on a `promised` invoice with no attention are handed over with `attention_reason = promise_date_passed` (invoice status stays `promised`) and the schedule becomes `alerted`; logged as `promise_date_passed`.
 3. **Silence check**: when the final playbook step (day 7) was sent, a **24h virtual grace** has elapsed with no actionable reply, and the invoice is still `chasing` with no attention and no pending resume → `attention_reason = no_reply` (status stays `chasing`), logged as `handed_over`.
 4. **Resume support** (`invoices.resume_requested_at`, set by the workspace actions in Phase 6): if unsent steps remain, the next unsent step is sent immediately regardless of day; if every step was already sent, a fresh final notice is sent **24h after resume** (`.r2` Message-ID threaded onto the existing thread) and the silence grace restarts from that new notice. While a resume is pending, an old final notice cannot re-flag `no_reply`.
@@ -136,7 +140,39 @@ Each `/api/admin/*` and tick takes the same advisory lock, so admin actions cann
 
 **Demo at default 2880×** (1 virtual day = 30 real seconds): click **Start run** (or `POST /api/admin/start` then `/api/tick`) → day-0 reminders go out immediately; click **+3d** → day-3 follow-ups; **+4d** → day-7 final notices; **+1d** → all 43 invoices are handed over as `no_reply` (24h grace elapsed). 129 outbound emails total, in about 4 minutes of real time if you let the 10s heartbeat run untouched, or in seconds with the fast-forward buttons. **Reset run** returns to a clean seeded state.
 
-At this phase "send" means writing to the `email_messages` simulated outbox and logging activity. Real SMTP delivery/retry, IMAP reply ingestion, classification, workspace actions/views and Vercel cron deployment remain for Phases 3–9.
+At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). IMAP reply ingestion, classification, workspace actions/views and Vercel cron deployment remain for Phases 4–9.
+
+### Phase 3: outbound email, threading and retries
+
+Set the transport in `.env.local` (or the deployment environment):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAIL_TRANSPORT` | `sim` | `sim` = simulated outbox only, `smtp` = real Nodemailer delivery |
+| `SMTP_HOST` | required for `smtp` | SMTP server hostname |
+| `SMTP_PORT` | `587` | SMTP port (`465` defaults `SMTP_SECURE=true`) |
+| `SMTP_SECURE` | `false` (`true` for port 465) | Implicit TLS (`true` for 465, usually `false` + STARTTLS on 587) |
+| `SMTP_USER` / `SMTP_PASS` | none | SMTP auth (omit for unauthenticated local sinks such as Mailpit) |
+| `SMTP_FROM` (or `EMAIL_FROM`, which wins) | `Accounts Receivable <accounts@followup.agent>` | From header/envelope sender |
+| `SMTP_MAX_CONNECTIONS` | `4` | Pooled SMTP connections and max concurrent invoice chains per tick |
+| `SMTP_MAX_ATTEMPTS` | `3` | Total tries per email, including the first |
+| `SMTP_RETRY_BASE_MS` | `500` | First retry delay; doubles each retry (`500`, `1000`, …) |
+
+How a send works (`lib/mail/`, `lib/scheduler/tick.ts`):
+
+1. The scheduler computes the reserved Message-ID `<inv-<no>.step-<n>@followup.agent>` (or `.r2` for a fresh final notice after resume), `In-Reply-To` = the previously stored Message-ID for that invoice, and `References` = the thread so far. All are passed explicitly to the adapter.
+2. `SmtpMailAdapter` sends via Nodemailer with `Message-ID`, `In-Reply-To`, `References`, and `Date` set from the virtual send time. The returned `info.messageId` is what gets stored in `email_messages`; later steps in the thread reference that stored value. Subjects keep the invoice number (`Payment reminder: INV-101`, etc.).
+3. On success the outbound `email_messages` row and an `email_sent` activity entry are written inside the tick's transaction. For preview-catching transports such as Ethereal, the transport's preview URL is returned as `emailsSent[].previewUrl` and stored in the activity metadata; the `/` Activity table shows an **Open Ethereal preview** link. On failure after retries the outbound row is **not** written, so the step is still unsent and the same reserved Message-ID is tried again on the next tick. An `email_failed` activity entry records the step, `tries`, transient/permanent flag, error code/response code, and `willRetry: true`. Later steps for that invoice wait so they never thread onto a message that was not sent.
+4. Transient failures (SMTP 4xx responses, connection/socket/timeout/DNS errors, or errors marked transient) retry with exponential backoff within the tick; permanent failures (5xx, `EAUTH`, malformed message, unknown errors) fail fast. Connects/retries use bounded per-invoice concurrency across different invoices while an invoice's own steps stay strictly sequential.
+
+To test real delivery into a test inbox:
+
+1. Put the inbox in `TEST_INBOX=you@your-test-domain.test` (plus-aliases are derived per customer) or copy `data/inboxes.example.csv` to `data/inboxes.csv`, then run `npm run db:seed`. Placeholder/example domains are rejected by seed.
+2. Fill `MAIL_TRANSPORT=smtp`, `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` in `.env.local`.
+3. Run `npm run dev`, click **Start run** (or `POST /api/admin/start` then `/api/tick`), and advance virtual time with the fast-forward buttons. The test inbox should receive the three templated emails per invoice with matching `Message-ID` / `In-Reply-To` / `References` headers and the invoice number in each subject.
+4. With `MAIL_TRANSPORT=sim` nothing leaves the machine; the same run only fills `email_messages`.
+
+**Ethereal option (capture + previews).** A public Ethereal account works over SMTP (`smtp.ethereal.email`, usually port `587`, `SMTP_SECURE=false`), is free, and allows up to 200 messages/hour — enough for the 129-email demo. It does not deliver to a real mailbox or accept inbound replies; instead, every send returns a public preview URL (`https://ethereal.email/message/...`) that the tick and Activity table surface as **Open Ethereal preview**. Generate credentials with Nodemailer's `createTestAccount()`, put the generated address in `TEST_INBOX` and as the SMTP user/from address, then `npm run db:seed`. Ethereal deletes previews after a few hours.
 
 ### How seed replaces placeholder emails
 

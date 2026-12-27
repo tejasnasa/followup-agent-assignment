@@ -31,7 +31,10 @@ function describeTick(data: JsonObject): string {
   const counts = data.counts as
     | { emailsSent?: number; promisesFlagged?: number; silenceFlagged?: number }
     | undefined;
-  return `${counts?.emailsSent ?? 0} email(s) sent, ${counts?.promisesFlagged ?? 0} promise alert(s), ${counts?.silenceFlagged ?? 0} no-reply flag(s)`;
+  const failed = Array.isArray(data.emailsFailed)
+    ? data.emailsFailed.length
+    : 0;
+  return `${counts?.emailsSent ?? 0} email(s) sent${failed > 0 ? `, ${failed} failed (step left unsent for retry)` : ""}, ${counts?.promisesFlagged ?? 0} promise alert(s), ${counts?.silenceFlagged ?? 0} no-reply flag(s)`;
 }
 
 function isoAt(data: JsonObject, key: string): string {

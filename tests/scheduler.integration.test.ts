@@ -1,6 +1,6 @@
 import path from "node:path";
 
-import { and, asc, count, eq } from "drizzle-orm";
+import { and, asc, count, eq, ne } from "drizzle-orm";
 import { drizzle, type NodePgDatabase } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { Pool } from "pg";
@@ -20,6 +20,7 @@ import { seedPlanToDatabase } from "../db/seed";
 import { DAY_MS, HOUR_MS } from "../lib/clock";
 import { SchedulerError } from "../lib/errors";
 import { loadSeedPlanFromFixtures } from "../lib/fixtures";
+import type { MailAdapter, OutboundEmail } from "../lib/mail";
 import {
   FINAL_REISSUE_DELAY_MS,
   SILENCE_GRACE_MS,
@@ -655,6 +656,190 @@ describeDb("Phase 2 scheduler against a real Postgres database", () => {
       expect(finalInvoice.attentionReason).toBe("no_reply");
       expect(finalInvoice.attachedAt?.toISOString()).toBe(day10Target.toISOString());
       expect(await totalEmails()).toBe(130);
+    },
+    120_000,
+  );
+
+  it(
+    "6. Phase 3 mail adapter: transient failures retry with backoff, failed steps stay unsent, and returned Message-IDs drive threading",
+    async () => {
+      // Keep just one invoice in the chase so this test only exercises one chain.
+      await db
+        .update(invoices)
+        .set({ status: "closed" })
+        .where(ne(invoices.invoiceNo, "INV-101"));
+      const started = await startRun(db, { realNow: T0, timeScale: 86_400 });
+      expect(started.invoicesStarted).toBe(1);
+
+      const [inv101] = await db
+        .select()
+        .from(invoices)
+        .where(eq(invoices.invoiceNo, "INV-101"));
+
+      let mode: "fail" | "succeed" = "fail";
+      const calls: OutboundEmail[] = [];
+      const adapter: MailAdapter = {
+        name: "mock-smtp",
+        sendConcurrency: 1,
+        async sendOutbound(email) {
+          calls.push(email);
+          if (mode === "fail") {
+            throw Object.assign(new Error("socket hang up"), {
+              code: "ECONNRESET",
+            });
+          }
+          // Simulate a test transport (Ethereal) returning its own Message-ID
+          // plus a preview URL.
+          return {
+            messageId: `<smtp-returned-inv-101-step-${email.stepNo}@verify.test>`,
+            response: "250 OK queued",
+            previewUrl: `https://ethereal.email/message/mock-${email.stepNo}`,
+          };
+        },
+      };
+
+      const sleeps: number[] = [];
+      const retry = {
+        maxAttempts: 3,
+        baseDelayMs: 500,
+        sleep: async (ms: number) => {
+          sleeps.push(ms);
+        },
+      };
+
+      // Tick 1: every try fails transiently -> 3 tries, backoff, no outbound row.
+      const failedTick = await runTick(db, {
+        realNow: T0,
+        mailAdapter: adapter,
+        retry,
+      });
+      expect(failedTick.counts).toEqual({
+        emailsSent: 0,
+        promisesFlagged: 0,
+        silenceFlagged: 0,
+      });
+      expect(failedTick.emailsSent).toEqual([]);
+      expect(failedTick.emailsFailed).toHaveLength(1);
+      expect(failedTick.emailsFailed[0]).toMatchObject({
+        invoiceNo: "INV-101",
+        step: 1,
+        stepName: "Reminder",
+        toAddr: inv101.contactEmail,
+        messageId: "<inv-101.step-1@followup.agent>",
+        attempt: 1,
+        tries: 3,
+        transient: true,
+        code: "ECONNRESET",
+      });
+      expect(calls).toHaveLength(3);
+      expect(calls.every((c) => c.messageId === "<inv-101.step-1@followup.agent>")).toBe(
+        true,
+      );
+      expect(sleeps).toEqual([500, 1000]);
+      expect(await totalEmails()).toBe(0);
+
+      const failureRows = await db
+        .select()
+        .from(activityLog)
+        .where(eq(activityLog.eventType, "email_failed"));
+      expect(failureRows).toHaveLength(1);
+      expect(failureRows[0]).toMatchObject({
+        invoiceId: inv101.id,
+        actor: "agent",
+        eventType: "email_failed",
+      });
+      expect(failureRows[0].reason).toContain(
+        "MOCK-SMTP delivery failed after 3 attempt(s) (transient)",
+      );
+      expect(failureRows[0].metadataJson).toMatchObject({
+        step: 1,
+        attempt: 1,
+        tries: 3,
+        transient: true,
+        code: "ECONNRESET",
+        willRetry: true,
+      });
+
+      const [stillChasing] = await db
+        .select()
+        .from(invoices)
+        .where(eq(invoices.id, inv101.id));
+      expect(stillChasing.status).toBe("chasing");
+      expect(stillChasing.attentionReason).toBeNull();
+
+      // Tick 2 at the same virtual instant: the failed step is still unsent,
+      // retries with the same reserved Message-ID, and stores the transport's
+      // returned Message-ID.
+      mode = "succeed";
+      const retriedTick = await runTick(db, {
+        realNow: T0,
+        mailAdapter: adapter,
+        retry,
+      });
+      expect(retriedTick.emailsFailed).toEqual([]);
+      expect(retriedTick.counts).toEqual({
+        emailsSent: 1,
+        promisesFlagged: 0,
+        silenceFlagged: 0,
+      });
+      expect(retriedTick.emailsSent[0]).toMatchObject({
+        invoiceNo: "INV-101",
+        step: 1,
+        attempt: 1,
+        messageId: "<smtp-returned-inv-101-step-1@verify.test>",
+        previewUrl: "https://ethereal.email/message/mock-1",
+      });
+      expect(calls).toHaveLength(4);
+      expect(calls[3].messageId).toBe("<inv-101.step-1@followup.agent>");
+      expect(sleeps).toEqual([500, 1000]); // no retry sleeps on success
+
+      const sentActivities = await db
+        .select()
+        .from(activityLog)
+        .where(eq(activityLog.eventType, "email_sent"));
+      expect(sentActivities).toHaveLength(1);
+      expect(sentActivities[0].metadataJson).toMatchObject({
+        previewUrl: "https://ethereal.email/message/mock-1",
+        transport: "mock-smtp",
+      });
+
+      let thread = await outboundFor("INV-101");
+      expect(thread).toHaveLength(1);
+      expect(thread[0]).toMatchObject({
+        stepNo: 1,
+        messageId: "<smtp-returned-inv-101-step-1@verify.test>",
+        inReplyTo: null,
+        references: null,
+      });
+
+      // Tick 3 at virtual day 3 (1 real second = 1 virtual day): step 2 threads
+      // onto the returned Message-ID stored for step 1.
+      const day3 = await runTick(db, {
+        realNow: new Date(T0.getTime() + 3_000),
+        mailAdapter: adapter,
+        retry,
+      });
+      expect(day3.counts).toEqual({
+        emailsSent: 1,
+        promisesFlagged: 0,
+        silenceFlagged: 0,
+      });
+      expect(day3.emailsSent[0]).toMatchObject({
+        invoiceNo: "INV-101",
+        step: 2,
+        attempt: 1,
+        messageId: "<smtp-returned-inv-101-step-2@verify.test>",
+      });
+
+      thread = await outboundFor("INV-101");
+      expect(thread.map((row) => row.stepNo)).toEqual([1, 2]);
+      expect(thread[1]).toMatchObject({
+        stepNo: 2,
+        messageId: "<smtp-returned-inv-101-step-2@verify.test>",
+        inReplyTo: "<smtp-returned-inv-101-step-1@verify.test>",
+        references: "<smtp-returned-inv-101-step-1@verify.test>",
+      });
+      expect(await totalEmails()).toBe(2);
     },
     120_000,
   );

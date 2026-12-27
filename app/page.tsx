@@ -18,6 +18,7 @@ interface ActivitySnapshot {
   eventType: string;
   summary: string;
   reason: string;
+  previewUrl: string | null;
 }
 
 interface Snapshot {
@@ -88,6 +89,7 @@ async function loadSnapshot(): Promise<
           eventType: activityLog.eventType,
           summary: activityLog.summary,
           reason: activityLog.reason,
+          metadataJson: activityLog.metadataJson,
         })
         .from(activityLog)
         .orderBy(desc(activityLog.id))
@@ -132,11 +134,26 @@ async function loadSnapshot(): Promise<
         activityCount: Number(activityRows[0]?.value ?? 0),
         activeRun: activeRunSnapshot,
         steps,
-        recentActivity: recentRows.map((row) => ({
-          ...row,
-          reason: row.reason ?? "",
-          virtualTs: row.virtualTs.toISOString(),
-        })),
+        recentActivity: recentRows.map((row) => {
+          const metadata =
+            typeof row.metadataJson === "object" && row.metadataJson !== null
+              ? (row.metadataJson as Record<string, unknown>)
+              : {};
+          const previewUrl =
+            typeof metadata.previewUrl === "string" &&
+            metadata.previewUrl.trim() !== ""
+              ? metadata.previewUrl.trim()
+              : null;
+          return {
+            id: row.id,
+            virtualTs: row.virtualTs.toISOString(),
+            actor: row.actor,
+            eventType: row.eventType,
+            summary: row.summary,
+            reason: row.reason ?? "",
+            previewUrl,
+          };
+        }),
       },
     };
   } catch (error) {
@@ -198,16 +215,18 @@ export default async function Page() {
       <header className="flex flex-col gap-3">
         <div className="flex items-center gap-3 font-mono text-xs tracking-widest text-muted-foreground uppercase">
           <span className="inline-block size-2 bg-primary" />
-          Follow-up Agent · Phase 2 scheduler
+          Follow-up Agent · Phase 3 outbound email
         </div>
         <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance">
-          Virtual clock and idempotent tick are running.
+          Virtual clock, idempotent tick and outbound mail are running.
         </h1>
         <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
-          The scheduler follows the playbook on a virtual clock. Outbound emails are recorded
-          in the simulated outbox (<code className="font-mono">email_messages</code>) at this
-          stage — real SMTP/IMAP and reply classification arrive in Phases 3–5, and the full
-          workspace UI in Phase 7.
+          The scheduler follows the playbook on a virtual clock. Outbound mail goes through a
+          pluggable adapter: <code className="font-mono">sim</code> (default) records messages in
+          the simulated outbox (<code className="font-mono">email_messages</code>); set{" "}
+          <code className="font-mono">MAIL_TRANSPORT=smtp</code> to send real email with
+          threading headers and transient-failure retries. IMAP reply ingestion, classification
+          and the full workspace UI arrive in Phases 4–7.
         </p>
       </header>
 
@@ -349,6 +368,16 @@ export default async function Page() {
                           <p className="mt-0.5 text-xs leading-relaxed text-muted-foreground">
                             {entry.reason}
                           </p>
+                          {entry.previewUrl ? (
+                            <a
+                              href={entry.previewUrl}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="mt-1 inline-block font-mono text-xs underline underline-offset-2"
+                            >
+                              Open Ethereal preview ↗
+                            </a>
+                          ) : null}
                         </td>
                       </tr>
                     ))}
