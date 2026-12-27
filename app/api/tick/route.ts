@@ -32,6 +32,29 @@ function inboundErrorResult(error: unknown): PollImapResult {
  * up by a bounded pending-classification sweep).
  */
 export async function POST() {
+  return handleTick();
+}
+
+/**
+ * Vercel Cron issues GET requests. When CRON_SECRET is configured, Vercel sends
+ * `Authorization: Bearer <CRON_SECRET>`; reject anything else. Without
+ * CRON_SECRET the GET behaves exactly like POST (one idempotent pass).
+ */
+export async function GET(request: Request) {
+  const secret = process.env.CRON_SECRET?.trim();
+  if (secret) {
+    const header = request.headers.get("authorization") ?? "";
+    if (header !== `Bearer ${secret}`) {
+      return Response.json(
+        { ok: false, error: { code: "UNAUTHORIZED", message: "Invalid cron secret" } },
+        { status: 401 },
+      );
+    }
+  }
+  return handleTick();
+}
+
+async function handleTick(): Promise<Response> {
   try {
     const db = getDb();
     const result = await runTick(db);

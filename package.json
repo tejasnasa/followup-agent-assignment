@@ -16,7 +16,9 @@
     "db:migrate": "drizzle-kit migrate",
     "db:seed": "tsx scripts/seed.ts",
     "sim:reply": "tsx scripts/sim-reply.ts",
-    "eval": "tsx scripts/eval.ts"
+    "eval": "tsx scripts/eval.ts",
+    "demo": "tsx scripts/demo.ts",
+    "demo:reset": "tsx scripts/demo.ts --reset"
   },
   "dependencies": {
     "@ui-sdk/core": "^0.1.0-beta.26",

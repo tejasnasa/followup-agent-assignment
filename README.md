@@ -2,6 +2,16 @@
 
 ProcWing builds AI agents that run supply-chain back-office work. A person steps in only when a decision is needed. This assignment is a small version of one of them: an agent that chases overdue invoices by email.
 
+## Live demo
+
+**https://followup-agent-beta.vercel.app/workspace**
+
+Deployed on Vercel (project `followup-agent`) with the Neon Postgres database connected through the Vercel integration. On the deployment mail runs in simulator mode (`MAIL_TRANSPORT=sim`, `INBOUND_TRANSPORT=sim`) so it never sends real email; the workspace ships with the full Phase 8 demo run already loaded. Open **Demo controls** (top right) to reset, start a run, change speed or fast-forward. The 41 replies are already classified; classifying new replies on the deployment needs `DEEPSEEK_API_KEY` in the Vercel production environment (see Phase 9).
+
+![Needs attention](docs/screenshots/needs-attention.png)
+
+More screenshots: [All invoices](docs/screenshots/invoices.png) · [Inbound replies](docs/screenshots/inbound.png) · [Activity](docs/screenshots/activity.png)
+
 ## What you're given
 
 - `invoices.csv`: 20 customers and 43 overdue invoices. The email addresses are placeholders; replace them with test inboxes you control.
@@ -53,7 +63,94 @@ A deep dive into your submission. We'll run it together, and you'll walk us thro
 
 ## Implementation status
 
-**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler), 3 (outbound email), 4 (inbound reply ingestion + matching), 5 (reply classification + extraction + eval harness), 6 (reply outcomes + workspace actions) and 7 (workspace UI at `/workspace`) are complete.** Deployment is Phase 9 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail. Inbound replies default to the simulator (`INBOUND_TRANSPORT=sim`); set `INBOUND_TRANSPORT=imap` to poll a real mailbox. Classification needs `DEEPSEEK_API_KEY`; without it replies are still ingested/matched and stored as `other` + `needs_review` (see Phase 5 below).
+**All nine phases of `plan.md` are complete** — scaffold/accounts (0), data model + seed (1), virtual clock + scheduler (2), outbound email (3), inbound reply ingestion + matching (4), reply classification + extraction + eval harness (5), reply outcomes + workspace actions (6), workspace UI at `/workspace` (7), scripted end-to-end demo (8) and Vercel deployment + README (9). With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail. Inbound replies default to the simulator (`INBOUND_TRANSPORT=sim`); set `INBOUND_TRANSPORT=imap` to poll a real mailbox. Classification needs `DEEPSEEK_API_KEY`; without it replies are still ingested/matched and stored as `other` + `needs_review` (see Phase 5 below). Design decisions and edge cases are written up in [`docs/decisions.md`](docs/decisions.md); deep-dive talking points are in [`docs/walkthrough.md`](docs/walkthrough.md).
+
+## Architecture
+
+```mermaid
+flowchart LR
+  subgraph Fixtures
+    CSV[invoices.csv]
+    PB[playbook.json]
+    SR[sample_replies.md]
+  end
+
+  subgraph Next["Next.js app (Vercel)"]
+    WS["/workspace<br/>server components + actions"]
+    TICK["POST/GET /api/tick<br/>advisory-locked pass"]
+    SIM["POST /api/sim/reply<br/>(simulator)"]
+  end
+
+  subgraph DB["Neon Postgres"]
+    INV[(invoices)]
+    MAIL[(email_messages)]
+    RM[(reply_matches / reply_analysis)]
+    PS[(promise_schedule)]
+    ACT[(activity_log)]
+    RUN[(runs)]
+  end
+
+  subgraph Ext["External"]
+    SMTP[SMTP / Ethereal]
+    IMAP[IMAP mailbox]
+    DS[DeepSeek flash<br/>JSON classification]
+  end
+
+  CSV --> SEED[seed] --> INV
+  PB --> SEED
+  SR --> SIM
+  WS --> TICK
+  WS -->|human actions| INV
+  TICK -->|due steps| MAIL
+  TICK --> SMTP
+  TICK -->|poll unseen| IMAP
+  IMAP --> MAIL
+  SIM --> MAIL
+  MAIL --> RM
+  RM -->|classify| DS
+  RM --> INV
+  RM --> PS
+  TICK --> PS
+  TICK --> ACT
+  WS --> ACT
+  TICK <--> RUN
+```
+
+## State machine
+
+```mermaid
+flowchart TD
+    NEW["NEW"] --> CHASING["CHASING"]
+    CHASING -->|"promise to pay (record date + amount)"| PROMISED["PROMISED"]
+    PROMISED -->|"promise date passes, not paid"| WS_PROMISE
+    CHASING -->|"says paid"| WS_PAID
+    PROMISED -->|"says paid"| WS_PAID
+    CHASING -->|"dispute (record reason)"| WS_DISPUTE
+    PROMISED -->|"dispute (record reason)"| WS_DISPUTE
+    CHASING -->|"final step sent, no reply"| WS_NOREPLY
+    CHASING -->|"anything else (log, continue playbook)"| CHASING
+
+    subgraph WS["IN WORKSPACE (needs attention)"]
+        WS_PAID["says_paid<br/>status: waiting_confirmation"]
+        WS_DISPUTE["dispute<br/>status: disputed"]
+        WS_PROMISE["promise_date_passed<br/>status: promised"]
+        WS_NOREPLY["no_reply<br/>status: chasing"]
+    end
+
+    WS_PAID -->|"confirm payment"| PAID["PAID (terminal)"]
+    WS_PAID -->|"not received, resume chasing"| CHASING
+    WS_DISPUTE -->|"resolved, resume chasing"| CHASING
+    WS_DISPUTE -->|"close"| CLOSED["CLOSED (terminal)"]
+    WS_PROMISE -->|"resume chasing"| CHASING
+    WS_PROMISE -->|"close with note"| CLOSED
+    WS_NOREPLY -->|"resume chasing"| CHASING
+    WS_NOREPLY -->|"close with note"| CLOSED
+
+    classDef ws fill:#fff4e5,stroke:#d97706,color:#7c2d12
+    class WS_PAID,WS_DISPUTE,WS_PROMISE,WS_NOREPLY ws
+```
+
+`status` ∈ `new | chasing | promised | disputed | waiting_confirmation | paid | closed`; `attention_reason` ∈ `null | says_paid | dispute | promise_date_passed | no_reply`. "In the workspace" means `attention_reason != null` and not yet acted on. See [`docs/decisions.md`](docs/decisions.md) for the transitions and edge cases in detail.
 
 What is in place:
 
@@ -95,7 +192,7 @@ What is in place:
   - **Inbound replies**: every inbound reply newest first with sender, subject/body, match status/reason, classification, resolved dates and amounts, and linked invoices (matched/candidate) — unmatched, needs-classifier and needs-review replies are highlighted and filterable so they are never silently dropped.
   - **Activity**: reverse-chronological audit trail with one timestamp, actor badge (agent/human), friendly event label, invoice/customer, summary and reason; filters for invoice, customer and free-text search.
   - **Demo controls** (`components/workspace/demo-controls.tsx`, shadcn `Sheet`): tucked behind a "Demo controls" button in the header so the simulator isn't the hero. Contains the simulation clock (virtual now, run day, speed, real seconds per virtual day), Start run, Tick now, Reset run, speed presets (real time / 60× / 2880× / 86,400×), fast-forward +1h/+1d/+3d/+4d and jump-to-time. When the time scale is not 1× a small "Demo clock · 2880× · <time>" pill appears in the header so the reviewer can see simulation is active. A "Show technical details" checkbox (persisted in `localStorage`, `hooks/use-demo-details.ts`) turns on raw event codes, virtual + real timestamps, classifier confidence/signals/source-UID, match basis and simulator hints across the views; it is off by default.
-- Tests: 145 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP, Phase 4 helpers/parser/matcher + all 41 sample-reply fixtures, Phase 5 schema/prompt/cost/classifier fallbacks/eval scoring + dates, Phase 6 pure outcome transitions/schedules/UTR extraction, Phase 7 next-step/format helpers) and 17 destructive Postgres integration tests (2 seed + 6 scheduler + 5 Phase 4 ingestion/IMAP-poller + 2 Phase 5 classification persistence/pending sweep + 2 Phase 6 41-reply replay/latest-reply-wins/workspace-actions + 1 Phase 7 workspace dashboard/action-refresh; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; the IMAP poller, evaluator/classifier and Phase 6 fixture classifier are tested through injectable client/fetcher seams.
+- Tests: 145 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP, Phase 4 helpers/parser/matcher + all 41 sample-reply fixtures, Phase 5 schema/prompt/cost/classifier fallbacks/eval scoring + dates, Phase 6 pure outcome transitions/schedules/UTR extraction, Phase 7 next-step/format helpers) and 18 destructive Postgres integration tests (2 seed + 6 scheduler + 5 Phase 4 ingestion/IMAP-poller + 2 Phase 5 classification persistence/pending sweep + 2 Phase 6 41-reply replay/latest-reply-wins/workspace-actions + 1 Phase 7 workspace dashboard/action-refresh; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; the IMAP poller, evaluator/classifier and Phase 6 fixture classifier are tested through injectable client/fetcher seams.
 - Dependencies: `pg` + Drizzle, `nodemailer`, `imapflow`, `mailparser`, `openai`, `zod`, `vitest`; `openai` powers Phase 5 DeepSeek classification.
 
 ### Run it locally
@@ -110,9 +207,15 @@ vercel env pull .env.local
 
 npm run db:migrate   # apply drizzle/ migrations (uses DATABASE_URL_UNPOOLED)
 npm run db:seed      # reset + load 43 invoices / 20 customers / 3 playbook steps
+npm run demo         # one command: seed → run → 41 replies → handovers → workspace actions (see Phase 8)
 npm run dev          # workspace at http://localhost:3000/workspace
 npm test             # unit tests; DB integration tests are skipped by default
 ```
+
+`npm run demo` needs `DEEPSEEK_API_KEY` in `.env.local` (for live classification)
+and is destructive to the app tables in `DATABASE_URL` (it re-seeds them). It
+forces the simulated mail transport unless you pass `--real-mail`. `npm run
+demo -- --reset` returns to a clean seeded state.
 
 To also run the destructive integration tests (they **truncate** the database in `TEST_DATABASE_URL`):
 
@@ -144,7 +247,7 @@ virtualNow = startedAtReal + virtualOffsetSeconds + (realNow − startedAtReal) 
 - any visit to `/workspace` (`after()` fires a tick after the response),
 - the 10-second heartbeat while the page is open,
 - the **Tick now**, **Fast-forward** and **Start run** buttons,
-- and can be called by cron on deploy (Phase 9).
+- and is called by the Vercel Cron backstop in `vercel.json` (`GET /api/tick`, daily on Hobby).
 
 Each pass handles all due work in one transaction:
 1. **Send due steps** for `chasing` invoices with `attention_reason = null`: sends the first unsent playbook step once its virtual due time is reached, and catches up every overdue step if the clock was fast-forwarded. Emails are rendered from `playbook.json` (`{contact_name}`, `{invoice_no}`, `{amount_inr}` with Indian grouping like `4,49,460`, `{due_date}` as `30 Nov 2026 (2026-11-30)`) with deterministic Message-IDs (`<inv-101.step-1@followup.agent>`, retries `.r2`) and `In-Reply-To` / `References` headers threading each invoice's mail. Every successful send is logged as `email_sent`; failed sends are logged as `email_failed` and leave the step unsent for the next tick. Delivery goes through the configured `MailAdapter` (see Phase 3 below).
@@ -163,12 +266,15 @@ Idempotency comes from the single-transaction pass + advisory lock + determinist
 | `POST /api/admin/speed` | `{ "timeScale": 2880 }` (must be > 0) | Changes speed while holding `virtualNow` constant; logs `human_action`. |
 | `POST /api/admin/fast-forward` | exactly one of `{ "to": "<ISO timestamp>" }` or `{ "seconds": <virtual seconds> }` | Jumps the virtual clock forward; target must be after current virtual time; logs `human_action`. Tick separately (the buttons do both). |
 | `POST /api/tick` | none | Runs one scheduler pass. |
+| `GET /api/tick` | none (or `Authorization: Bearer $CRON_SECRET` when set) | Same pass for Vercel Cron. |
 
 Each `/api/admin/*` and tick takes the same advisory lock, so admin actions cannot race a tick. Invalid inputs return `400` with `{ ok: false, error: { code, message } }`; missing active run returns `409`.
 
 **Demo at default 2880×** (1 virtual day = 30 real seconds): click **Start run** (or `POST /api/admin/start` then `/api/tick`) → day-0 reminders go out immediately; click **+3d** → day-3 follow-ups; **+4d** → day-7 final notices; **+1d** → all 43 invoices are handed over as `no_reply` (24h grace elapsed). 129 outbound emails total, in about 4 minutes of real time if you let the 10s heartbeat run untouched, or in seconds with the fast-forward buttons. **Reset run** returns to a clean seeded state.
 
-At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). Reply classification and its eval harness are in Phase 5 below; workspace actions/views and Vercel cron deployment remain for Phases 6–9.
+At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). Reply classification and its eval harness are in Phase 5 below; the workspace actions/views are Phases 6–7, the scripted demo is Phase 8 and the Vercel deployment is Phase 9.
+
+**Vercel Cron backstop (`vercel.json`).** `/api/tick` also accepts `GET` for Vercel Cron (`0 5 * * *` — the Hobby plan allows one run per day; the visit/heartbeat ticks are what drive the live demo). When `CRON_SECRET` is set in the environment, `GET /api/tick` requires `Authorization: Bearer <CRON_SECRET>` (Vercel sends it automatically); `POST /api/tick` stays open for the heartbeat and buttons. `GET` without `CRON_SECRET` behaves exactly like `POST`.
 
 ### Phase 3: outbound email, threading and retries
 
@@ -275,6 +381,108 @@ npm run eval -- --model deepseek-flash --budget 0.50
 ```
 
 Live evaluation with `DEEPSEEK_API_KEY` configured and `deepseek-flash` passed all 41 replies: classification 41/41 (100%, gate ≥95%), target invoices 41/41 (100%, gate 100%), promised dates 41/41, amounts 41/41, secondary signals 41/41. One primary model call per reply (no retries were needed); total tokens 195,626 prompt + 4,227 completion = 199,853; estimated cost **$0.005538** against the $0.50 cap.
+
+### Phase 8: scripted end-to-end demo
+
+`npm run demo` (`scripts/demo.ts`) runs the whole story from a clean, re-seeded
+database to a populated workspace in a few minutes, driving the real
+production pipeline (scheduler, simulator ingest/matching, live DeepSeek
+classification, outcome application and workspace actions). It freezes its
+real-time reference so the virtual timeline is deterministic even though live
+classifier calls take a few seconds each, forces the simulated mail transport
+unless `--real-mail` is passed, and prints a check mark for every Phase 8
+acceptance item. Use `npm run demo -- --reset` to return to a clean seeded
+state (`resetRun`: active run marked reset, emails/activity/replies/promises
+wiped, invoices back to `new`).
+
+What the script does:
+
+1. **Seed** 43 invoices / 20 customers / 3 playbook steps; start a run at
+   4320× (1 virtual day = 20s); tick → 43 day-0 reminders.
+2. **Day 0 replies** (19 samples) injected with their step-1 thread headers:
+   promise, dispute + "already paid" supersede (INV-103), paid, rate dispute,
+   "other" replies including auto-reply #35 and out-of-office #10, and the
+   past-date promise #36. Asserts #4 supersedes #3, and #35/#10 stay `chasing`.
+3. **+3 days**, tick → 33 day-3 follow-ups (including INV-137 and INV-108, so
+   auto-reply/OOO did not stop chasing); 15 more replies arrive.
+4. **+4 days**, tick → 20 day-7 final notices (INV-137 and INV-108 get theirs
+   too); the remaining 7 replies arrive, including multi-invoice #11 and #32.
+5. **+1 day**, tick → 10 `no_reply` handovers after the 24h silence grace, and
+   any promises whose date passed by then are flagged. Asserts all 41 replies
+   matched, classified and none needs review.
+6. **Promise-date path**: asserts INV-117 (#17 "Will be paid on 31st") is in the
+   workspace as `promise_date_passed` once its promised date passes (the script
+   jumps the clock past the resolved date if needed).
+7. **Human actions** (all eight action types): resume a `no_reply` invoice →
+   after 24h a fresh final notice with a `.r2` Message-ID; confirm a `says
+   paid` invoice → `paid`; mark another not received → chasing; resolve a
+   dispute → chasing; close a dispute with a note; resume a `promise_date_passed`
+   invoice; close another `promise_date_passed` invoice with a note; close a
+   `no_reply` invoice with a note.
+8. Final tick delivers the remaining playbook steps for the resumed invoices,
+   prints the populated workspace (status counts, workspace items by reason,
+   activity count, reply classification mix) and leaves the run at 1× so the
+   final state stays stable for review.
+
+### Phase 9: deployment, docs and screenshots
+
+- **Vercel production:** <https://followup-agent-beta.vercel.app/workspace>
+  (project `followup-agent`, deployed with `vercel deploy --prod`). The Neon
+  database is the one connected through the Vercel integration; migrations
+  were applied and the Phase 8 demo left a populated workspace. Production env
+  vars: the Neon-integration variables, plus `DEEPSEEK_API_KEY` (required for
+  live classification of new replies — add it in the Vercel project settings or
+  with `vercel env add DEEPSEEK_API_KEY production`). `DEEPSEEK_MODEL`,
+  `MAIL_TRANSPORT=sim` and `INBOUND_TRANSPORT=sim` use their defaults;
+  `CRON_SECRET` is optional and only guards `GET /api/tick`. `.vercelignore`
+  keeps `.env*` out of the uploaded source.
+- **Mail on the deployment** is simulator mode so reviewers cannot make it send
+  real email. To run the deployed-style app with real mail, set
+  `MAIL_TRANSPORT=smtp` and the `SMTP_*` variables (or `INBOUND_TRANSPORT=imap`
+  and `IMAP_*` for real replies) and redeploy — the code path is identical.
+  Locally, `.env.example` documents every switch.
+- **`vercel.json`** adds a daily Vercel Cron (`GET /api/tick`, `0 5 * * *`).
+  Hobby plans only allow one cron run a day and cron does not hit the second
+  precision needed for an accelerated clock; the visit-triggered tick and the
+  10-second heartbeat while `/workspace` is open are what keep runs moving.
+- **Docs:** [`docs/decisions.md`](docs/decisions.md) covers latest-reply-wins,
+  partial payments/TDS, no-date promises, past dates, multi-invoice and
+  unmatched matching, auto-replies/OOO, silence, human actions, why no
+  LangGraph, and the clock/tick design. [`docs/walkthrough.md`](docs/walkthrough.md)
+  holds the deep-dive talking points (pipeline, prompt design, failure
+  handling, evaluation, what to improve next).
+- **Screenshots** (captured from the live deployment): [Needs attention](docs/screenshots/needs-attention.png),
+  [All invoices](docs/screenshots/invoices.png), [Inbound replies](docs/screenshots/inbound.png),
+  [Activity](docs/screenshots/activity.png).
+
+### Known limitations
+
+- **No auth / single operator.** The workspace and `/api/admin/*` routes are
+  open and the operator name is free text; this is deliberate for a demo that
+  reviewers can drive. Production needs SSO, roles and per-user assignment.
+- **Deployment runs mail in simulator mode** (no SMTP/IMAP credentials were
+  attached to the Vercel project). Real sending/polling is implemented
+  (`MAIL_TRANSPORT=smtp`, `INBOUND_TRANSPORT=imap`): the SMTP adapter is
+  exercised by the unit suite with real Nodemailer delivery against an
+  in-process local SMTP sink; no live IMAP mailbox was available, so the IMAP
+  poller is covered by the injectable-fetcher integration test and the same
+  ingest pipeline through the simulator.
+- **Payment verification is manual.** "Says paid" is never auto-confirmed; a
+  human confirms it. There is no bank/UTR reconciliation feed.
+- **Email parsing scope.** Forwards, deep quoted threads, attachments and
+  non-English replies are handled only as far as the sample replies require
+  (thread headers, invoice numbers, sender, simple quoted text). A reply that
+  mentions an old invoice number in quoted history can inherit that match.
+- **Dates are resolved for the sample phrases.** The deterministic resolver
+  covers the English/Hinglish phrases in the sample set; unknown phrases fall
+  back to no date (chase-for-date), not a guess.
+- **Scale.** A tick is one transaction over all due invoices: fine for 43 (or
+  a few hundred) invoices, not for tens of thousands. The Vercel Hobby cron
+  is daily only and serverless function duration caps how many SMTP sends one
+  tick can do.
+- **Hobby plan:** the deployed project stays within Vercel Hobby limits (one
+  cron per day, function duration limits); the 10-second heartbeat is the
+  primary tick driver.
 
 ### How seed replaces placeholder emails
 
