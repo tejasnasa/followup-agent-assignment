@@ -1,11 +1,18 @@
 import { after } from "next/server";
-import { count, countDistinct, desc, eq } from "drizzle-orm";
+import { and, count, countDistinct, desc, eq, inArray } from "drizzle-orm";
 
 import { RunControls } from "@/components/run-controls";
 import { getDb } from "@/db";
-import { activityLog, emailMessages, invoices, playbookSteps } from "@/db/schema";
+import {
+  activityLog,
+  emailMessages,
+  invoices,
+  playbookSteps,
+  replyMatches,
+} from "@/db/schema";
 import { DAY_MS, virtualNow as computeVirtualNow } from "@/lib/clock";
 import { INVOICE_STATUSES, type InvoiceStatus } from "@/lib/domain";
+import { getInboundTransport, pollImapInbox } from "@/lib/inbound";
 import { getActiveRun } from "@/lib/scheduler/run";
 import { runTick } from "@/lib/scheduler/tick";
 
@@ -21,12 +28,36 @@ interface ActivitySnapshot {
   previewUrl: string | null;
 }
 
+interface ReplyMatchSnapshot {
+  invoiceNo: string;
+  customerName: string;
+  role: string;
+  basis: string;
+}
+
+interface InboundReplySnapshot {
+  id: number;
+  receivedAt: string;
+  source: string;
+  uid: number | null;
+  fromAddr: string;
+  subject: string;
+  body: string;
+  matchStatus: string;
+  matchBasis: string;
+  matchReason: string;
+  matches: ReplyMatchSnapshot[];
+}
+
 interface Snapshot {
   invoiceCount: number;
   customerCount: number;
   statusCounts: Record<InvoiceStatus, number>;
   attentionCount: number;
   emailCount: number;
+  inboundCount: number;
+  unmatchedReplyCount: number;
+  needsClassifierCount: number;
   activityCount: number;
   activeRun: {
     id: number;
@@ -37,6 +68,7 @@ interface Snapshot {
   } | null;
   steps: { step: number; name: string; day: number; subject: string }[];
   recentActivity: ActivitySnapshot[];
+  recentReplies: InboundReplySnapshot[];
 }
 
 function emptyStatusCounts(): Record<InvoiceStatus, number> {
@@ -57,8 +89,12 @@ async function loadSnapshot(): Promise<
       steps,
       recentRows,
       outboundRows,
+      inboundRowsCount,
+      unmatchedRows,
+      needsClassifierRows,
       activityRows,
       activeRun,
+      recentInboundRows,
     ] = await Promise.all([
       db
         .select({
@@ -98,8 +134,47 @@ async function loadSnapshot(): Promise<
         .select({ value: count() })
         .from(emailMessages)
         .where(eq(emailMessages.direction, "out")),
+      db
+        .select({ value: count() })
+        .from(emailMessages)
+        .where(eq(emailMessages.direction, "in")),
+      db
+        .select({ value: count() })
+        .from(emailMessages)
+        .where(
+          and(
+            eq(emailMessages.direction, "in"),
+            eq(emailMessages.matchStatus, "unmatched"),
+          ),
+        ),
+      db
+        .select({ value: count() })
+        .from(emailMessages)
+        .where(
+          and(
+            eq(emailMessages.direction, "in"),
+            eq(emailMessages.matchStatus, "needs_classifier"),
+          ),
+        ),
       db.select({ value: count() }).from(activityLog),
       getActiveRun(db),
+      db
+        .select({
+          id: emailMessages.id,
+          receivedAt: emailMessages.receivedAt,
+          source: emailMessages.source,
+          uid: emailMessages.uid,
+          fromAddr: emailMessages.fromAddr,
+          subject: emailMessages.subject,
+          body: emailMessages.body,
+          matchStatus: emailMessages.matchStatus,
+          matchBasis: emailMessages.matchBasis,
+          matchReason: emailMessages.matchReason,
+        })
+        .from(emailMessages)
+        .where(eq(emailMessages.direction, "in"))
+        .orderBy(desc(emailMessages.id))
+        .limit(12),
     ]);
 
     const totals = totalsRows[0];
@@ -123,6 +198,34 @@ async function loadSnapshot(): Promise<
       };
     }
 
+    const recentInboundIds = recentInboundRows.map((row) => row.id);
+    const matchRows =
+      recentInboundIds.length > 0
+        ? await db
+            .select({
+              replyId: replyMatches.replyId,
+              invoiceNo: invoices.invoiceNo,
+              customerName: invoices.customerName,
+              role: replyMatches.role,
+              basis: replyMatches.basis,
+            })
+            .from(replyMatches)
+            .innerJoin(invoices, eq(replyMatches.invoiceId, invoices.id))
+            .where(inArray(replyMatches.replyId, recentInboundIds))
+            .orderBy(replyMatches.id)
+        : [];
+    const matchesByReply = new Map<number, ReplyMatchSnapshot[]>();
+    for (const row of matchRows) {
+      const list = matchesByReply.get(row.replyId) ?? [];
+      list.push({
+        invoiceNo: row.invoiceNo,
+        customerName: row.customerName,
+        role: row.role,
+        basis: row.basis,
+      });
+      matchesByReply.set(row.replyId, list);
+    }
+
     return {
       ok: true,
       data: {
@@ -131,9 +234,25 @@ async function loadSnapshot(): Promise<
         statusCounts,
         attentionCount,
         emailCount: Number(outboundRows[0]?.value ?? 0),
+        inboundCount: Number(inboundRowsCount[0]?.value ?? 0),
+        unmatchedReplyCount: Number(unmatchedRows[0]?.value ?? 0),
+        needsClassifierCount: Number(needsClassifierRows[0]?.value ?? 0),
         activityCount: Number(activityRows[0]?.value ?? 0),
         activeRun: activeRunSnapshot,
         steps,
+        recentReplies: recentInboundRows.map((row) => ({
+          id: row.id,
+          receivedAt: (row.receivedAt ?? new Date(0)).toISOString(),
+          source: row.source ?? "",
+          uid: row.uid,
+          fromAddr: row.fromAddr,
+          subject: row.subject,
+          body: row.body,
+          matchStatus: row.matchStatus ?? "",
+          matchBasis: row.matchBasis ?? "",
+          matchReason: row.matchReason ?? "",
+          matches: matchesByReply.get(row.id) ?? [],
+        })),
         recentActivity: recentRows.map((row) => {
           const metadata =
             typeof row.metadataJson === "object" && row.metadataJson !== null
@@ -201,10 +320,20 @@ function Info({ label, value, hint }: { label: string; value: string; hint?: str
 export default async function Page() {
   const snapshot = await loadSnapshot();
 
-  // Any visit to the workspace fires one scheduler pass after the response.
+  // Any visit to the workspace fires one scheduler pass after the response;
+  // with IMAP inbound enabled it also checks the inbox once.
   after(async () => {
     try {
-      await runTick(getDb());
+      const tick = await runTick(getDb());
+      if (tick.status !== "busy") {
+        try {
+          if (getInboundTransport() === "imap") {
+            await pollImapInbox(getDb());
+          }
+        } catch (error) {
+          console.error("Page-visit IMAP poll failed:", error);
+        }
+      }
     } catch (error) {
       console.error("Page-visit tick failed:", error);
     }
@@ -215,24 +344,25 @@ export default async function Page() {
       <header className="flex flex-col gap-3">
         <div className="flex items-center gap-3 font-mono text-xs tracking-widest text-muted-foreground uppercase">
           <span className="inline-block size-2 bg-primary" />
-          Follow-up Agent · Phase 3 outbound email
+          Follow-up Agent · Phase 4 inbound ingestion &amp; matching
         </div>
         <h1 className="max-w-3xl text-3xl font-semibold tracking-tight text-balance">
-          Virtual clock, idempotent tick and outbound mail are running.
+          Replies land in one pipeline, with invoice matching and safe unmatched review.
         </h1>
         <p className="max-w-3xl text-sm leading-relaxed text-muted-foreground">
-          The scheduler follows the playbook on a virtual clock. Outbound mail goes through a
-          pluggable adapter: <code className="font-mono">sim</code> (default) records messages in
-          the simulated outbox (<code className="font-mono">email_messages</code>); set{" "}
-          <code className="font-mono">MAIL_TRANSPORT=smtp</code> to send real email with
-          threading headers and transient-failure retries. IMAP reply ingestion, classification
-          and the full workspace UI arrive in Phases 4–7.
+          IMAP polls unseen mail on the same 10s tick heartbeat (set{" "}
+          <code className="font-mono">INBOUND_TRANSPORT=imap</code>); the simulator accepts replies
+          through <code className="font-mono">POST /api/sim/reply</code> or{" "}
+          <code className="font-mono">npm run sim:reply</code>. Matching checks threading headers,
+          then invoice numbers, then the sender&apos;s open invoices; unmatched replies stay
+          visible below for a human. Classification and the full workspace UI arrive in Phases
+          5–7.
         </p>
       </header>
 
       {snapshot.ok ? (
         <>
-          <section aria-label="Run totals" className="grid grid-cols-2 gap-4 md:grid-cols-4">
+          <section aria-label="Run totals" className="grid grid-cols-2 gap-4 md:grid-cols-3 lg:grid-cols-5">
             <Stat
               label="Invoices"
               value={snapshot.data.invoiceCount}
@@ -246,12 +376,17 @@ export default async function Page() {
             <Stat
               label="Needs attention"
               value={snapshot.data.attentionCount}
-              hint="handed over to workspace"
+              hint="invoices handed over"
             />
             <Stat
               label="Emails sent"
               value={snapshot.data.emailCount}
               hint={`${snapshot.data.activityCount} activity entries`}
+            />
+            <Stat
+              label="Replies in"
+              value={snapshot.data.inboundCount}
+              hint={`${snapshot.data.unmatchedReplyCount} unmatched · ${snapshot.data.needsClassifierCount} need classifier`}
             />
           </section>
 
@@ -387,6 +522,106 @@ export default async function Page() {
             )}
           </section>
 
+          <section className="flex flex-col gap-4" aria-label="Inbound replies">
+            <div className="flex items-baseline justify-between gap-4">
+              <h2 className="text-sm font-medium tracking-wide uppercase">
+                Inbound replies · latest {snapshot.data.recentReplies.length}
+              </h2>
+              <span className="font-mono text-xs text-muted-foreground">
+                {snapshot.data.inboundCount} received · {snapshot.data.unmatchedReplyCount} unmatched ·{" "}
+                {snapshot.data.needsClassifierCount} need classifier
+              </span>
+            </div>
+            {snapshot.data.recentReplies.length === 0 ? (
+              <div className="border border-dashed border-border p-5 text-sm leading-relaxed text-muted-foreground">
+                No replies yet. With <code className="font-mono">INBOUND_TRANSPORT=sim</code>,
+                inject one via <code className="font-mono">POST /api/sim/reply</code> or{" "}
+                <code className="font-mono">npm run sim:reply -- --sample 1</code>. With{" "}
+                <code className="font-mono">INBOUND_TRANSPORT=imap</code>, unseen mail is fetched
+                on the tick heartbeat and stored with raw source + UID.
+              </div>
+            ) : (
+              <div className="overflow-x-auto border border-border">
+                <table className="w-full text-left text-sm">
+                  <thead className="bg-muted text-xs tracking-wide text-muted-foreground uppercase">
+                    <tr>
+                      <th className="px-4 py-3 font-medium">Received</th>
+                      <th className="px-4 py-3 font-medium">From</th>
+                      <th className="px-4 py-3 font-medium">Reply</th>
+                      <th className="px-4 py-3 font-medium">Match</th>
+                      <th className="px-4 py-3 font-medium">Linked invoices · reason</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {snapshot.data.recentReplies.map((reply) => {
+                      const problematic =
+                        reply.matchStatus === "unmatched" ||
+                        reply.matchStatus === "needs_classifier";
+                      return (
+                        <tr
+                          key={reply.id}
+                          className={`border-t border-border align-top ${
+                            reply.matchStatus === "unmatched" ? "bg-destructive/5" : ""
+                          }`}
+                        >
+                          <td className="px-4 py-3 font-mono text-xs whitespace-nowrap text-muted-foreground">
+                            <div>{formatTimestamp(reply.receivedAt)}</div>
+                            <div className="mt-1">
+                              {reply.source}
+                              {reply.uid !== null ? ` · UID ${reply.uid}` : ""}
+                            </div>
+                          </td>
+                          <td className="max-w-48 px-4 py-3 font-mono text-xs break-all">
+                            {reply.fromAddr}
+                          </td>
+                          <td className="max-w-80 px-4 py-3">
+                            <p className="text-xs font-medium text-muted-foreground">
+                              {reply.subject || "(no subject)"}
+                            </p>
+                            <p className="mt-1 leading-relaxed whitespace-pre-wrap">{reply.body}</p>
+                          </td>
+                          <td className="px-4 py-3">
+                            <span
+                              className={`inline-block border px-1.5 py-0.5 font-mono text-xs uppercase ${
+                                problematic
+                                  ? "border-destructive/50 text-destructive"
+                                  : "border-border"
+                              }`}
+                            >
+                              {reply.matchStatus}
+                            </span>
+                            <div className="mt-1 font-mono text-[11px] text-muted-foreground">
+                              {reply.matchBasis || "no basis"}
+                            </div>
+                          </td>
+                          <td className="max-w-80 px-4 py-3">
+                            {reply.matches.length > 0 ? (
+                              <ul className="space-y-0.5 font-mono text-xs">
+                                {reply.matches.map((match) => (
+                                  <li key={`${reply.id}-${match.role}-${match.invoiceNo}`}>
+                                    <span className="uppercase">{match.role}</span> ·{" "}
+                                    {match.invoiceNo} · {match.customerName} ({match.basis})
+                                  </li>
+                                ))}
+                              </ul>
+                            ) : (
+                              <p className="font-mono text-xs text-destructive">
+                                Unmatched reply — needs a human
+                              </p>
+                            )}
+                            <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
+                              {reply.matchReason}
+                            </p>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </section>
+
           <section className="flex flex-col gap-4">
             <div className="flex items-baseline justify-between gap-4">
               <h2 className="text-sm font-medium tracking-wide uppercase">Playbook loaded from data/</h2>
@@ -439,8 +674,9 @@ export default async function Page() {
       )}
 
       <footer className="mt-auto border-t border-border pt-5 text-xs leading-relaxed text-muted-foreground">
-        This phase writes rendered playbook emails to the simulated outbox only — no SMTP
-        connection yet. Until <code className="font-mono">TEST_INBOX</code> or{" "}
+        Outbound mail uses <code className="font-mono">MAIL_TRANSPORT</code> (simulated outbox or
+        SMTP); inbound replies use <code className="font-mono">INBOUND_TRANSPORT</code> (simulator
+        injection or IMAP). Until <code className="font-mono">TEST_INBOX</code> or{" "}
         <code className="font-mono">data/inboxes.csv</code> is configured, seed uses reserved{" "}
         <code className="font-mono">.invalid</code> addresses so nothing can reach
         example.com.

@@ -19,16 +19,24 @@ import {
   ACTORS,
   ATTENTION_REASONS,
   EMAIL_DIRECTIONS,
+  INBOUND_SOURCES,
   INVOICE_STATUSES,
+  MATCH_BASES,
   PROMISE_STATES,
   REPLY_CLASSIFICATIONS,
+  REPLY_MATCH_ROLES,
+  REPLY_MATCH_STATUSES,
   RUN_STATUSES,
   type Actor,
   type AttentionReason,
   type EmailDirection,
+  type InboundSource,
   type InvoiceStatus,
+  type MatchBasis,
   type PromiseState,
   type ReplyClassification,
+  type ReplyMatchRole,
+  type ReplyMatchStatus,
   type RunStatus,
 } from "../lib/domain";
 
@@ -117,9 +125,15 @@ export const emailMessages = pgTable(
   "email_messages",
   {
     id: serial("id").primaryKey(),
-    invoiceId: integer("invoice_id")
-      .notNull()
-      .references(() => invoices.id, { onDelete: "cascade" }),
+    /**
+     * Outbound mail always belongs to one invoice. Inbound mail is linked
+     * through `reply_matches` (many-to-many); this column holds the primary
+     * matched invoice for convenience, or null when unmatched / awaiting the
+     * classifier.
+     */
+    invoiceId: integer("invoice_id").references(() => invoices.id, {
+      onDelete: "cascade",
+    }),
     direction: text("direction").$type<EmailDirection>().notNull(),
     /** Playbook step number for outbound mail; null for inbound. */
     stepNo: integer("step_no"),
@@ -134,20 +148,78 @@ export const emailMessages = pgTable(
     receivedAt: timestamp("received_at", { withTimezone: true, mode: "date" }),
     /** IMAP UID (inbox-specific); dedupe is ultimately keyed on message_id. */
     uid: integer("uid"),
+    /** Inbound provenance only; null for outbound rows. */
+    source: text("source").$type<InboundSource>(),
+    /** Raw RFC822 source as fetched/injected, kept for audit/reparse. */
+    rawMessage: text("raw_message"),
+    /** Inbound matching outcome; null for outbound rows. */
+    matchStatus: text("match_status").$type<ReplyMatchStatus>(),
+    matchBasis: text("match_basis").$type<MatchBasis>(),
+    matchReason: text("match_reason"),
     createdAt: createdAt(),
   },
   (t) => [
     index("email_messages_invoice_idx").on(t.invoiceId),
     uniqueIndex("email_messages_message_id_uq").on(t.messageId),
+    // IMAP UID is unique per mailbox; synthetic/sim messages use their own source.
+    uniqueIndex("email_messages_source_uid_uq")
+      .on(t.source, t.uid)
+      .where(sql`uid is not null`),
     index("email_messages_in_reply_to_idx").on(t.inReplyTo),
     index("email_messages_uid_idx").on(t.uid),
+    index("email_messages_match_status_idx").on(t.matchStatus),
     check("email_messages_direction_ck", oneOf("direction", EMAIL_DIRECTIONS)),
+    check("email_messages_source_ck", sql`source is null or ${oneOf("source", INBOUND_SOURCES)}`),
+    check(
+      "email_messages_match_status_ck",
+      sql`match_status is null or ${oneOf("match_status", REPLY_MATCH_STATUSES)}`,
+    ),
+    check(
+      "email_messages_match_basis_ck",
+      sql`match_basis is null or ${oneOf("match_basis", MATCH_BASES)}`,
+    ),
     check("email_messages_step_no_ck", sql`step_no is null or step_no > 0`),
     check(
       "email_messages_direction_timestamps_ck",
       sql`(direction = 'out' and sent_at is not null and step_no is not null)
           or (direction = 'in' and received_at is not null)`,
     ),
+    check(
+      "email_messages_outbound_invoice_ck",
+      sql`direction <> 'out' or invoice_id is not null`,
+    ),
+    check(
+      "email_messages_inbound_match_ck",
+      sql`direction <> 'in' or (source is not null and match_status is not null)`,
+    ),
+  ],
+);
+
+// ---------------------------------------------------------------------------
+// reply_matches — links one inbound reply to one or many invoices
+// ---------------------------------------------------------------------------
+
+export const replyMatches = pgTable(
+  "reply_matches",
+  {
+    id: serial("id").primaryKey(),
+    replyId: integer("reply_id")
+      .notNull()
+      .references(() => emailMessages.id, { onDelete: "cascade" }),
+    invoiceId: integer("invoice_id")
+      .notNull()
+      .references(() => invoices.id, { onDelete: "cascade" }),
+    /** `matched` is a decision; `candidate` awaits the Phase 5 classifier. */
+    role: text("role").$type<ReplyMatchRole>().notNull().default("matched"),
+    basis: text("basis").$type<MatchBasis>().notNull(),
+    createdAt: createdAt(),
+  },
+  (t) => [
+    uniqueIndex("reply_matches_reply_invoice_uq").on(t.replyId, t.invoiceId),
+    index("reply_matches_invoice_idx").on(t.invoiceId),
+    index("reply_matches_reply_idx").on(t.replyId),
+    check("reply_matches_role_ck", oneOf("role", REPLY_MATCH_ROLES)),
+    check("reply_matches_basis_ck", oneOf("basis", MATCH_BASES)),
   ],
 );
 
@@ -283,6 +355,8 @@ export type PlaybookStep = typeof playbookSteps.$inferSelect;
 export type NewPlaybookStep = typeof playbookSteps.$inferInsert;
 export type EmailMessage = typeof emailMessages.$inferSelect;
 export type NewEmailMessage = typeof emailMessages.$inferInsert;
+export type ReplyMatch = typeof replyMatches.$inferSelect;
+export type NewReplyMatch = typeof replyMatches.$inferInsert;
 export type ReplyAnalysis = typeof replyAnalysis.$inferSelect;
 export type NewReplyAnalysis = typeof replyAnalysis.$inferInsert;
 export type PromiseSchedule = typeof promiseSchedule.$inferSelect;

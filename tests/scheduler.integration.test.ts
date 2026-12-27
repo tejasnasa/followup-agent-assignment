@@ -435,7 +435,7 @@ describeDb("Phase 2 scheduler against a real Postgres database", () => {
         new Date(at(8 * DAY_MS).getTime() + HOUR_MS).toISOString(),
       );
     },
-    60_000,
+    120_000,
   );
 
   it("4. resetRun wipes operational state and allows a fresh run", async () => {

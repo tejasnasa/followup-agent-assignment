@@ -26,6 +26,29 @@ export type AttentionReason = (typeof ATTENTION_REASONS)[number];
 export const EMAIL_DIRECTIONS = ["out", "in"] as const;
 export type EmailDirection = (typeof EMAIL_DIRECTIONS)[number];
 
+/** Where an inbound reply came from: real IMAP or the simulator endpoint/CLI. */
+export const INBOUND_SOURCES = ["imap", "sim"] as const;
+export type InboundSource = (typeof INBOUND_SOURCES)[number];
+
+/** Outcome of matching an inbound reply to invoices (Phase 4). */
+export const REPLY_MATCH_STATUSES = ["matched", "needs_classifier", "unmatched"] as const;
+export type ReplyMatchStatus = (typeof REPLY_MATCH_STATUSES)[number];
+
+/** A reply can be decisively linked, or hold candidate links awaiting the classifier. */
+export const REPLY_MATCH_ROLES = ["matched", "candidate"] as const;
+export type ReplyMatchRole = (typeof REPLY_MATCH_ROLES)[number];
+
+export const MATCH_BASES = [
+  "thread",
+  "invoice_number",
+  "quoted_thread",
+  "sender_single_open",
+  "sender_candidates",
+  "classifier",
+  "manual",
+] as const;
+export type MatchBasis = (typeof MATCH_BASES)[number];
+
 export const REPLY_CLASSIFICATIONS = [
   "promise_to_pay",
   "dispute",

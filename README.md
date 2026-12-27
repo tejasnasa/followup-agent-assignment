@@ -53,13 +53,13 @@ A deep dive into your submission. We'll run it together, and you'll walk us thro
 
 ## Implementation status
 
-**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler) and 3 (outbound email) are complete.** Inbound reply ingestion, classification and workspace actions/UI arrive in Phases 4–7 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail.
+**Phases 0 (scaffold/accounts), 1 (data model + seed), 2 (virtual clock + scheduler), 3 (outbound email) and 4 (inbound reply ingestion + matching) are complete.** Reply classification, workspace actions and the full workspace UI arrive in Phases 5–7 of `plan.md`. With the default `MAIL_TRANSPORT=sim`, outbound messages are rendered and stored in the simulated outbox (`email_messages`) and nothing leaves the machine; set `MAIL_TRANSPORT=smtp` to send real mail. Inbound replies default to the simulator (`INBOUND_TRANSPORT=sim`); set `INBOUND_TRANSPORT=imap` to poll a real mailbox.
 
 What is in place:
 
 - Next.js 16 (App Router) + shadcn/ui scaffold, TypeScript, Tailwind.
 - Neon Postgres project provisioned through Vercel and linked to the Vercel project `followup-agent` (free plan). `vercel env pull` writes `DATABASE_URL` and `DATABASE_URL_UNPOOLED` into `.env.local`; `.env.example` lists every variable used across the plan.
-- `db/schema.ts` + generated SQL migrations in `drizzle/` for all seven tables: `invoices`, `playbook_steps`, `email_messages`, `reply_analysis`, `promise_schedule`, `activity_log`, `runs`. Statuses/reasons/directions are TypeScript constants in `lib/domain.ts`, backed by Postgres `CHECK` constraints; indexes, foreign keys and amount/date checks are in the migrations too. `0001_phase2_scheduler.sql` adds `runs.virtual_offset_seconds`, `invoices.resume_requested_at` and a partial unique index allowing only one active run.
+- `db/schema.ts` + generated SQL migrations in `drizzle/` for all eight tables: the seven core tables `invoices`, `playbook_steps`, `email_messages`, `reply_analysis`, `promise_schedule`, `activity_log`, `runs`, plus the Phase 4 `reply_matches` join table so one inbound reply can link to one or many invoices. Statuses/reasons/directions/match outcomes are TypeScript constants in `lib/domain.ts`, backed by Postgres `CHECK` constraints; indexes, foreign keys and amount/date checks are in the migrations too. `0001_phase2_scheduler.sql` adds `runs.virtual_offset_seconds`, `invoices.resume_requested_at` and a partial unique index allowing only one active run. `0002_*.sql` makes `email_messages.invoice_id` nullable for inbound mail and adds `source`, `uid`, `raw_message`, `match_status`, `match_basis`, `match_reason` and a partial unique index on `(source, uid)`.
 - `data/` holds the read-only fixtures (moved from the repo root): `invoices.csv`, `playbook.json`, `sample_replies.md`, plus `inboxes.example.csv`.
 - Seed pipeline (`lib/seed-plan.ts` pure + `scripts/seed.ts` CLI): validates the CSV/JSON, replaces every placeholder email with a test address, and resets + inserts everything in one transaction. Re-running is idempotent.
 - Phase 2 scheduler: one virtual clock (`lib/clock.ts`), template rendering with Indian INR grouping (`lib/template.ts`), idempotent serialized tick (`lib/scheduler/tick.ts`), admin run controls (`lib/scheduler/run.ts`), API routes (`/api/tick`, `/api/admin/*`) and a readiness/control page at `/` with a 10s heartbeat while a run is active.
@@ -67,8 +67,15 @@ What is in place:
   - `SimulatedMailAdapter` (`MAIL_TRANSPORT=sim`, default): no network; the scheduler writes rendered messages only to `email_messages`.
   - `SmtpMailAdapter` (`MAIL_TRANSPORT=smtp`): real delivery through Nodemailer with pooled connections, explicit `Message-ID` / `In-Reply-To` / `References` headers, and the transport-returned `Message-ID` stored in `email_messages`.
   - Deterministic Message-ID per `(invoice, step, attempt)`, subjects always keep the invoice number, and every successful send logs `email_sent`. Transient SMTP failures (4xx responses, connection/timeout/DNS errors) retry with exponential backoff (default 3 tries, 500 ms base; tunable with `SMTP_MAX_ATTEMPTS` / `SMTP_RETRY_BASE_MS`); permanent failures (5xx, auth) fail fast. A send that still fails leaves no outbound row — the step stays unsent — logs `email_failed`, and is retried on the next tick.
-- Tests: 44 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP) and 8 destructive Postgres integration tests (2 seed + 6 scheduler; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; scheduler failure/retry/threading behaviour is covered against Postgres.
-- Dependencies for later phases are already installed: `pg` + Drizzle, `openai`, `nodemailer`, `imapflow`, `zod`, `vitest`, `tsx`.
+- Phase 4 inbound replies (`lib/inbound/`):
+  - **IMAP poller** (`pollImapInbox`, `ImapFlowInboxFetcher`): with `INBOUND_TRANSPORT=imap`, the 10-second `/api/tick` heartbeat also fetches unseen mail, stores the raw RFC822 source and IMAP UID in `email_messages`, matches it, and marks successfully ingested messages `\Seen`. A crash between storage and mark-seen is safe: redelivery dedupes on Message-ID and on `(source, uid)`.
+  - **Simulator**: `POST /api/sim/reply` and `npm run sim:reply` accept structured JSON (`from`, `to`, `subject`, `body`, `inReplyTo`, `references`, `messageId`, `uid`, `receivedAt`) or raw RFC822 `raw`/`rawMessage`, then feed the exact same ingest + matching pipeline. The endpoint returns `403` when `INBOUND_TRANSPORT=imap`.
+  - **Deterministic matching priority** (`lib/inbound/match.ts`): (1) `In-Reply-To`/`References` → outbound invoice mail via stored Message-IDs; (2) `INV-\d+` in subject/body → invoice must exist and belong to the sender's customer (an unknown sender may only rely on a `Re:`/`Fwd:` subject or quoted thread text); (3) sender address → the customer's open invoices: exactly one links directly, several become `needs_classifier` candidate links; (4) everything else is `unmatched`.
+  - **Multi-invoice replies** (#11 `INV-109/110/111`, #32 `INV-132/133/134`) create one inbound row plus one `reply_matches` row per invoice. Unknown/new senders (#15) can match through thread headers/quoted context, are logged with `senderKnown: false`, and never change `invoices.contact_email`.
+  - Every ingest logs one `reply_received` activity with the outcome and links; unmatched replies are explicitly logged and shown in the `/` Inbound replies table (with match status/basis/reason) for a human.
+  - Shared `lib/message-id.ts` helpers normalise Message-IDs, addresses, invoice numbers and quoted text; `mailparser` parses real RFC822/MIME messages.
+- Tests: 72 unit tests (seed plan, virtual clock, templates, mail config/retry/SMTP, Phase 4 helpers/parser/matcher + all 41 sample-reply fixtures) and 13 destructive Postgres integration tests (2 seed + 6 scheduler + 5 Phase 4 ingestion/IMAP-poller; skipped unless `TEST_DATABASE_URL` is set). The mail unit suite runs real Nodemailer SMTP delivery against an in-process local SMTP sink; the IMAP poller is tested through an injectable fetcher seam.
+- Dependencies: `pg` + Drizzle, `nodemailer`, `imapflow`, `mailparser`, `zod`, `vitest`; `openai` is installed for Phase 5 classification.
 
 ### Run it locally
 
@@ -140,7 +147,7 @@ Each `/api/admin/*` and tick takes the same advisory lock, so admin actions cann
 
 **Demo at default 2880×** (1 virtual day = 30 real seconds): click **Start run** (or `POST /api/admin/start` then `/api/tick`) → day-0 reminders go out immediately; click **+3d** → day-3 follow-ups; **+4d** → day-7 final notices; **+1d** → all 43 invoices are handed over as `no_reply` (24h grace elapsed). 129 outbound emails total, in about 4 minutes of real time if you let the 10s heartbeat run untouched, or in seconds with the fast-forward buttons. **Reset run** returns to a clean seeded state.
 
-At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). IMAP reply ingestion, classification, workspace actions/views and Vercel cron deployment remain for Phases 4–9.
+At the default `MAIL_TRANSPORT=sim`, "send" means writing to the `email_messages` simulated outbox and logging activity. With `MAIL_TRANSPORT=smtp`, the same tick sends real email (see below). Reply classification, workspace actions/views and Vercel cron deployment remain for Phases 5–9.
 
 ### Phase 3: outbound email, threading and retries
 
@@ -174,6 +181,50 @@ To test real delivery into a test inbox:
 
 **Ethereal option (capture + previews).** A public Ethereal account works over SMTP (`smtp.ethereal.email`, usually port `587`, `SMTP_SECURE=false`), is free, and allows up to 200 messages/hour — enough for the 129-email demo. It does not deliver to a real mailbox or accept inbound replies; instead, every send returns a public preview URL (`https://ethereal.email/message/...`) that the tick and Activity table surface as **Open Ethereal preview**. Generate credentials with Nodemailer's `createTestAccount()`, put the generated address in `TEST_INBOX` and as the SMTP user/from address, then `npm run db:seed`. Ethereal deletes previews after a few hours.
 
+### Phase 4: reading replies, invoice matching and unmatched review
+
+Inbound transport is selected by `INBOUND_TRANSPORT` (default `sim`):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `INBOUND_TRANSPORT` | `sim` | `sim` = inject through endpoint/CLI; `imap` = poll unseen mail from a real mailbox |
+| `IMAP_HOST` | required for `imap` | IMAP server hostname |
+| `IMAP_PORT` | `993` | IMAP port |
+| `IMAP_SECURE` | `true` (for 993) | Implicit TLS; set `false` with STARTTLS ports such as `143`/`1143` |
+| `IMAP_USER` / `IMAP_PASS` | required | Mailbox credentials |
+| `IMAP_MAILBOX` | `INBOX` | Mailbox to poll |
+
+**Simulator endpoint.** With `INBOUND_TRANSPORT=sim`, `POST /api/sim/reply` accepts either structured JSON:
+
+```bash
+curl -X POST http://localhost:3000/api/sim/reply -H "Content-Type: application/json" -d '{
+  "from": "Rakesh Sharma <agent+sharma-traders@your-test-inbox.test>",
+  "subject": "Re: Payment reminder: INV-101",
+  "body": "We will release payment by 30th December.",
+  "inReplyTo": "<inv-101.step-1@followup.agent>",
+  "references": "<inv-101.step-1@followup.agent>"
+}'
+```
+
+or raw RFC822 in `raw` / `rawMessage` (same parser as IMAP). It returns the stored reply id, match status/basis/reason, linked/candidate invoices, `senderKnown` and activity id. Re-injecting the same Message-ID or same `(source, uid)` is an idempotent `duplicate` result. When `INBOUND_TRANSPORT=imap` the endpoint is disabled with `403`.
+
+**Simulator CLI.** `npm run sim:reply -- --sample 1` injects a sample reply from `data/sample_replies.md` using the seeded customer's email and step-1 threading headers (the CLI also supports `--sample 11,32`, `--json '{...}'`, `--json-file reply.json`, `--raw-file message.eml`, or individual `--from/--subject/--body/--in-reply-to/--references` flags). This is the quickest Phase 4 demo: start a run (so step-1 Message-IDs exist), inject a sample, and refresh `/`.
+
+**IMAP poller.** When `INBOUND_TRANSPORT=imap`, `POST /api/tick` runs the normal outbound tick and then one bounded poll of unseen messages. The `/` page-visit `after()` hook and the 10-second heartbeat while a run is active both hit `/api/tick`; a busy tick (`status: "busy"`) skips the poll. For each unseen message the poller parses the raw RFC822 source (`mailparser`), ingests it with the original raw source + IMAP UID, then marks successfully handled messages `\Seen`. If the process dies after storing a reply but before marking it seen, the next poll sees it again and dedupes by Message-ID or `(source, uid)`. IMAP connection/config errors are reported in the tick response as `inbound.status = "error"` without failing the outbound tick.
+
+**How matching works (`lib/inbound/match.ts`, strict priority):**
+
+1. **Thread headers** — `In-Reply-To` / `References` Message-IDs are looked up against stored outbound `email_messages.message_id`; every matched outbound invoice is linked (`basis: "thread"`). This is how multi-invoice replies link all invoices.
+2. **Invoice numbers** — `INV-\d+` in subject/body, deduped, must exist and belong to the sender's customer. Valid mentions become matched links; invalid/foreign mentions are ignored when there is at least one valid one, otherwise the reply is `unmatched` (never silently falls through to a sender guess). An unknown sender may only use a number from a `Re:`/`Fwd:` subject or quoted thread text (`basis: "quoted_thread"`); new-text-only numbers from an unknown address are not trusted.
+3. **Sender address** — normalized against `invoices.contact_email`; among the customer's **open** invoices (not `paid`/`closed`): exactly one → matched (`sender_single_open`); several → `needs_classifier` with all open invoices stored as `candidate` links (`sender_candidates`) for the Phase 5 classifier; none → unmatched.
+4. **Fallback** — any unresolved mail is stored with `match_status = "unmatched"`, no invoice link, and a `reply_received` activity whose summary/reason says why; it is visible in the workspace for a human.
+
+**Multi-invoice linking and storage.** Every inbound message is one `email_messages` row (`direction = "in"`, `invoice_id` = primary matched invoice or null, plus `source`, `uid`, `raw_message`, `match_status`, `match_basis`, `match_reason`). `reply_matches` stores one row per linked invoice (`role = "matched"` or `"candidate"`, unique per reply+invoice). For example sample #11 links `INV-109`, `INV-110`, `INV-111` to one reply; sample #32 does the same for `INV-132/133/134`. One `reply_received` activity is logged per ingested reply; duplicates write nothing.
+
+**Unknown/new sender safety.** Sample #15 comes from a new AP address not on file. It matches `INV-115` via thread/quoted context, logs `senderKnown: false` with a summary noting the contact on file is unchanged, and ingestion never updates `invoices.contact_email`. Only a human action in the Phase 6 workspace should change customer records.
+
+**Unmatched workspace view.** The `/` page now shows an **Inbound replies** section with recent replies, source/UID, sender, subject/body, match status/basis and linked invoices (matched or candidate) or an explicit unmatched notice with the reason. Unmatched and `needs_classifier` counts also appear in the top stats. No live IMAP mailbox was available during development (Ethereal captures outbound previews only, not inbound replies), so the IMAP path is covered by parser/unit tests, the injectable-fetcher integration test, and live simulator injection; a real mailbox requires setting the `IMAP_*` variables above and a test inbox with IMAP access.
+
 ### How seed replaces placeholder emails
 
 Seed never stores or sends to `example.com` / `example.org` / `example.net`; any mapping that uses them is rejected. Resolution per customer, in order:
@@ -189,6 +240,7 @@ Useful commands:
 | `npm run db:generate` | Generate a new Drizzle migration from `db/schema.ts` |
 | `npm run db:migrate` | Apply pending migrations (`drizzle-kit migrate`) |
 | `npm run db:seed` | Reset all app tables and load `data/` fixtures |
+| `npm run sim:reply -- --sample 1` | Inject a sample inbound reply through the simulator pipeline |
 | `npm run typecheck` | `tsc --noEmit` |
 | `npm run lint` | ESLint |
 | `npm run build` | Production build |

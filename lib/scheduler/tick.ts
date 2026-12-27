@@ -539,9 +539,11 @@ export async function runTick(
 
       const historyByInvoice = new Map<number, OutboundHistoryRow[]>();
       for (const row of outboundRows) {
-        const list = historyByInvoice.get(row.invoiceId);
-        if (list) list.push(row);
-        else historyByInvoice.set(row.invoiceId, [row]);
+        if (row.invoiceId === null) continue;
+        const historyRow: OutboundHistoryRow = { ...row, invoiceId: row.invoiceId };
+        const list = historyByInvoice.get(historyRow.invoiceId);
+        if (list) list.push(historyRow);
+        else historyByInvoice.set(historyRow.invoiceId, [historyRow]);
       }
 
       const fromAddr = getMailFrom(process.env);

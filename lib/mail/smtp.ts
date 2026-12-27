@@ -1,6 +1,9 @@
 import { createTransport, getTestMessageUrl, type Transporter } from "nodemailer";
 
+import { normalizeMessageId } from "../message-id";
 import type { MailAdapter, MailSendResult, OutboundEmail } from "./types";
+
+export { normalizeMessageId };
 
 export interface SmtpAdapterConfig {
   host: string;
@@ -13,13 +16,6 @@ export interface SmtpAdapterConfig {
   maxConnections?: number;
   /** Connection/greeting timeout per socket in ms (default 15s). */
   timeoutMs?: number;
-}
-
-export function normalizeMessageId(value: string): string {
-  const trimmed = value.trim();
-  if (!trimmed) return trimmed;
-  if (trimmed.startsWith("<") && trimmed.endsWith(">")) return trimmed;
-  return `<${trimmed.replace(/^<+/, "").replace(/>+$/, "")}>`;
 }
 
 /**

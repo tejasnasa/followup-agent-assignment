@@ -176,7 +176,7 @@ export async function resetRun(db: Database): Promise<ResetRunResult> {
       .returning({ id: runs.id });
 
     await tx.execute(
-      sql`truncate table activity_log, reply_analysis, promise_schedule, email_messages restart identity cascade`,
+      sql`truncate table activity_log, reply_matches, reply_analysis, promise_schedule, email_messages restart identity cascade`,
     );
 
     const resetInvoices = await tx

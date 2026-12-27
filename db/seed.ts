@@ -20,7 +20,7 @@ export async function seedPlanToDatabase(
     await db.transaction(async (tx) => {
       // CASCADE covers the FK dependants; listing them is documentation.
       await tx.execute(
-        sql`truncate table activity_log, reply_analysis, promise_schedule, email_messages, invoices, playbook_steps, runs restart identity cascade`,
+        sql`truncate table activity_log, reply_matches, reply_analysis, promise_schedule, email_messages, invoices, playbook_steps, runs restart identity cascade`,
       );
 
       await tx.insert(playbookSteps).values(

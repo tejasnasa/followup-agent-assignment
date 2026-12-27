@@ -34,7 +34,27 @@ function describeTick(data: JsonObject): string {
   const failed = Array.isArray(data.emailsFailed)
     ? data.emailsFailed.length
     : 0;
-  return `${counts?.emailsSent ?? 0} email(s) sent${failed > 0 ? `, ${failed} failed (step left unsent for retry)` : ""}, ${counts?.promisesFlagged ?? 0} promise alert(s), ${counts?.silenceFlagged ?? 0} no-reply flag(s)`;
+  const inbound = data.inbound as
+    | {
+        status?: string;
+        ingested?: number;
+        matched?: number;
+        needsClassifier?: number;
+        unmatched?: number;
+        errors?: unknown[];
+      }
+    | undefined;
+  const inboundText =
+    inbound && inbound.status !== "disabled"
+      ? inbound.status === "error"
+        ? "; inbox poll error"
+        : `; inbox: ${inbound.ingested ?? 0} new (${inbound.matched ?? 0} matched, ${inbound.needsClassifier ?? 0} need classifier, ${inbound.unmatched ?? 0} unmatched)${
+            Array.isArray(inbound.errors) && inbound.errors.length > 0
+              ? `, ${inbound.errors.length} inbox error(s)`
+              : ""
+          }`
+      : "";
+  return `${counts?.emailsSent ?? 0} email(s) sent${failed > 0 ? `, ${failed} failed (step left unsent for retry)` : ""}, ${counts?.promisesFlagged ?? 0} promise alert(s), ${counts?.silenceFlagged ?? 0} no-reply flag(s)${inboundText}`;
 }
 
 function isoAt(data: JsonObject, key: string): string {
