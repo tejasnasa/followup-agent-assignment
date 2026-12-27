@@ -25,6 +25,11 @@ import {
 } from "./deepseek";
 import { resolvePromisedDate } from "./dates";
 import { emptyTokenUsage } from "./pricing";
+import {
+  applyOutcomeInTransaction,
+  resolveClassifierMatchesInTransaction,
+  type AppliedReplyOutcome,
+} from "../outcomes/persist";
 import type {
   ClassificationResult,
   ClassifierFallback,
@@ -62,6 +67,8 @@ export interface ClassifyReplyResult {
   classification: StoredReplyClassification;
   created: boolean;
   activityId: number | null;
+  /** Phase 6 invoice transitions/schedules/activities applied for this reply. */
+  outcome: AppliedReplyOutcome | null;
 }
 
 export interface IngestAndClassifyResult extends IngestInboundResult {
@@ -249,7 +256,7 @@ export async function classifyReply(
   if (!options.force) {
     const existing = await getReplyClassification(db, replyId);
     if (existing) {
-      return { replyId, classification: existing, created: false, activityId: null };
+      return { replyId, classification: existing, created: false, activityId: null, outcome: null };
     }
   }
 
@@ -459,6 +466,7 @@ export async function classifyReply(
     usage: stored.usage,
   };
 
+  let outcome: AppliedReplyOutcome | null = null;
   const activityId = await db.transaction(async (tx) => {
     await tx
       .insert(replyAnalysis)
@@ -467,6 +475,7 @@ export async function classifyReply(
         target: replyAnalysis.replyId,
         set: setValues,
       });
+    await resolveClassifierMatchesInTransaction(tx, reply, stored);
     const rows = await tx
       .insert(activityLog)
       .values({
@@ -480,10 +489,11 @@ export async function classifyReply(
         metadataJson: metadata,
       })
       .returning({ id: activityLog.id });
+    outcome = await applyOutcomeInTransaction(tx, replyId, stored, reply, realNow);
     return rows[0]?.id ?? null;
   });
 
-  return { replyId, classification: stored, created: true, activityId };
+  return { replyId, classification: stored, created: true, activityId, outcome };
 }
 
 /**
@@ -515,6 +525,7 @@ export async function ingestAndClassifyReply(
           classification: existing,
           created: false,
           activityId: null,
+          outcome: null,
         },
       };
     }

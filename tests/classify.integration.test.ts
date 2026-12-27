@@ -176,7 +176,7 @@ describeDb("Phase 5 classification persistence + evaluation path against Postgre
       model: "deepseek-flash",
     });
     expect(client.calls).toHaveLength(1);
-    expect(await activityCount()).toBe(activitiesBefore + 2);
+    expect(await activityCount()).toBe(activitiesBefore + 3);
 
     const replyRow = await inboundFor(built.messageId!);
     expect(replyRow.matchStatus).toBe("matched");
@@ -228,8 +228,19 @@ describeDb("Phase 5 classification persistence + evaluation path against Postgre
       fallback: "none",
     });
 
-    // Phase 5 only records analysis/activity; invoice state changes are Phase 6.
-    expect((await invoiceRow("INV-101")).status).toBe("chasing");
+    // Phase 6 applies the promise: chasing -> promised, schedule created.
+    const inv101After = await invoiceRow("INV-101");
+    expect(inv101After.status).toBe("promised");
+    expect(inv101After.attentionReason).toBeNull();
+    const [inv101Schedule] = await db
+      .select()
+      .from(schema.promiseSchedule)
+      .where(eq(schema.promiseSchedule.invoiceId, inv101.id));
+    expect(inv101Schedule).toMatchObject({
+      promisedDate: "2026-12-30",
+      promisedAmountInr: inv101.amountInr,
+      state: "active",
+    });
 
     // Duplicate delivery must not call the model or add another activity row.
     const duplicate = await ingestAndClassifyReply(db, built, {
@@ -244,10 +255,11 @@ describeDb("Phase 5 classification persistence + evaluation path against Postgre
       replyId: replyRow.id,
       created: false,
       activityId: null,
+      outcome: null,
     });
     expect(duplicate.classification?.classification.classification).toBe("promise_to_pay");
     expect(client.calls).toHaveLength(1);
-    expect(await activityCount()).toBe(activitiesBefore + 2);
+    expect(await activityCount()).toBe(activitiesBefore + 3);
     const [analysisCount] = await db.select({ value: count() }).from(replyAnalysis);
     expect(Number(analysisCount.value)).toBe(1);
 
