@@ -6,7 +6,7 @@ ProcWing builds AI agents that run supply-chain back-office work. A person steps
 
 **https://followup-agent-beta.vercel.app/workspace**
 
-Deployed on Vercel (project `followup-agent`) with the Neon Postgres database connected through the Vercel integration. On the deployment mail runs in simulator mode (`MAIL_TRANSPORT=sim`, `INBOUND_TRANSPORT=sim`) so it never sends real email; the workspace ships with the full Phase 8 demo run already loaded. Open **Demo controls** (top right) to reset, start a run, change speed or fast-forward. The 41 replies are already classified; classifying new replies on the deployment needs `DEEPSEEK_API_KEY` in the Vercel production environment (see Phase 9).
+Deployed on Vercel (project `followup-agent`) with the Neon Postgres database connected through the Vercel integration. On the deployment outbound mail goes through real SMTP (`MAIL_TRANSPORT=smtp`) to an **Ethereal test account**: "sent" mail is delivered to Ethereal and its preview URL is linked from each `email_sent` row in **Activity** (turn on *Show technical details* in Demo controls); no customer receives real email because every seeded contact address is a plus-alias of that test inbox. Inbound replies use the simulator (`INBOUND_TRANSPORT=sim`). The workspace ships with the full Phase 8 demo run already loaded. Open **Demo controls** (top right) to reset, start a run, change speed or fast-forward. Reply classification uses `DEEPSEEK_API_KEY` from the Vercel production environment.
 
 ![Needs attention](docs/screenshots/needs-attention.png)
 
@@ -430,17 +430,18 @@ What the script does:
   (project `followup-agent`, deployed with `vercel deploy --prod`). The Neon
   database is the one connected through the Vercel integration; migrations
   were applied and the Phase 8 demo left a populated workspace. Production env
-  vars: the Neon-integration variables, plus `DEEPSEEK_API_KEY` (required for
-  live classification of new replies — add it in the Vercel project settings or
-  with `vercel env add DEEPSEEK_API_KEY production`). `DEEPSEEK_MODEL`,
-  `MAIL_TRANSPORT=sim` and `INBOUND_TRANSPORT=sim` use their defaults;
-  `CRON_SECRET` is optional and only guards `GET /api/tick`. `.vercelignore`
-  keeps `.env*` out of the uploaded source.
-- **Mail on the deployment** is simulator mode so reviewers cannot make it send
-  real email. To run the deployed-style app with real mail, set
-  `MAIL_TRANSPORT=smtp` and the `SMTP_*` variables (or `INBOUND_TRANSPORT=imap`
-  and `IMAP_*` for real replies) and redeploy — the code path is identical.
-  Locally, `.env.example` documents every switch.
+  vars: the Neon-integration variables, `DEEPSEEK_API_KEY` (live classification),
+  `MAIL_TRANSPORT=smtp` with the `SMTP_*` credentials of an Ethereal test
+  account, and `INBOUND_TRANSPORT=sim` (default; Ethereal has no inbound
+  mailbox). `CRON_SECRET` is optional and only guards `GET /api/tick`.
+  `.vercelignore` keeps `.env*` out of the uploaded source.
+- **Mail on the deployment:** outbound uses real SMTP to the Ethereal test
+  inbox (every send returns a public preview URL shown in Activity with
+  *Show technical details* on; Ethereal allows 200 messages/hour — reset +
+  start + full fast-forward is 129). Inbound replies come from the simulator
+  (`POST /api/sim/reply` or the CLI), not a real mailbox; to poll a real
+  mailbox set `INBOUND_TRANSPORT=imap` and the `IMAP_*` variables and
+  redeploy — the code path is identical.
 - **`vercel.json`** adds a daily Vercel Cron (`GET /api/tick`, `0 5 * * *`).
   Hobby plans only allow one cron run a day and cron does not hit the second
   precision needed for an accelerated clock; the visit-triggered tick and the
@@ -460,13 +461,13 @@ What the script does:
 - **No auth / single operator.** The workspace and `/api/admin/*` routes are
   open and the operator name is free text; this is deliberate for a demo that
   reviewers can drive. Production needs SSO, roles and per-user assignment.
-- **Deployment runs mail in simulator mode** (no SMTP/IMAP credentials were
-  attached to the Vercel project). Real sending/polling is implemented
-  (`MAIL_TRANSPORT=smtp`, `INBOUND_TRANSPORT=imap`): the SMTP adapter is
-  exercised by the unit suite with real Nodemailer delivery against an
-  in-process local SMTP sink; no live IMAP mailbox was available, so the IMAP
-  poller is covered by the injectable-fetcher integration test and the same
-  ingest pipeline through the simulator.
+- **Inbound on the deployment is the simulator.** Outbound mail is real SMTP
+  to an Ethereal test account (preview links, no real recipients); Ethereal
+  does not accept inbound replies, so IMAP polling (`INBOUND_TRANSPORT=imap`)
+  is implemented and covered by the injectable-fetcher integration test and
+  the shared ingest pipeline, but no live IMAP mailbox was available to test
+  against. The SMTP adapter is exercised by the unit suite with real Nodemailer
+  delivery against an in-process local SMTP sink.
 - **Payment verification is manual.** "Says paid" is never auto-confirmed; a
   human confirms it. There is no bank/UTR reconciliation feed.
 - **Email parsing scope.** Forwards, deep quoted threads, attachments and

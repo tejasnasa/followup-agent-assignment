@@ -166,5 +166,6 @@ so it survives restarts and serverless instances.
 - With `MAIL_TRANSPORT=smtp` the same tick sends real mail; with the default
   `sim` it only writes the simulated outbox. The same switch exists for inbound
   (`INBOUND_TRANSPORT=imap` polls unseen mail; `sim` uses the simulator
-  endpoint/CLI). The deployed demo runs both in `sim` mode so it can be
-  exercised safely without sending real email to anyone.
+  endpoint/CLI). The deployed demo sends outbound mail over real SMTP to an
+  Ethereal test account (preview links only, no real recipients) and takes
+  inbound replies from the simulator.
