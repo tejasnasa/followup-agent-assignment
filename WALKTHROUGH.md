@@ -68,16 +68,20 @@ What to point at along the way (all already in the populated workspace):
 ### Live reply command
 
 ```bash
-curl -s -X POST https://followup-agent-beta.vercel.app/api/sim/reply \
-  -H "Content-Type: application/json" \
-  -d '{
-    "from": "Patel Packaging <halle.watsica63+patel-packaging@ethereal.email>",
-    "subject": "Re: Payment reminder: INV-105",
-    "body": "Payment done today via NEFT. UTR: HDFCN52026122800123. Please check.",
-    "inReplyTo": "<inv-105.step-1@followup.agent>",
-    "references": "<inv-105.step-1@followup.agent>",
-    "messageId": "<demo-inv-105-001@inbound.followup.test>"
-  }'
+$body = @{
+    from      = "Patel Packaging <halle.watsica63+patel-packaging@ethereal.email>"
+    subject   = "Re: Payment reminder: INV-105"
+    body      = "Payment done today via NEFT. UTR: HDFCN52026122800123. Please check."
+    inReplyTo = "<inv-105.step-1@followup.agent>"
+    references = "<inv-105.step-1@followup.agent>"
+    messageId = "<demo-inv-105-001@inbound.followup.test>"
+} | ConvertTo-Json
+
+Invoke-RestMethod `
+    -Uri "https://followup-agent-beta.vercel.app/api/sim/reply" `
+    -Method POST `
+    -ContentType "application/json" `
+    -Body $body
 ```
 
 If the live call is slow or the network is bad: run `npm run sim:reply -- --sample 5`
