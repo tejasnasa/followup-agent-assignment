@@ -6,7 +6,9 @@ ProcWing builds AI agents that run supply-chain back-office work. A person steps
 
 **https://followup-agent-beta.vercel.app/workspace**
 
-Deployed on Vercel (project `followup-agent`) with the Neon Postgres database connected through the Vercel integration. On the deployment outbound mail goes through real SMTP (`MAIL_TRANSPORT=smtp`) to an **Ethereal test account**: "sent" mail is delivered to Ethereal and its preview URL is linked from each `email_sent` row in **Activity** (turn on *Show technical details* in Demo controls); no customer receives real email because every seeded contact address is a plus-alias of that test inbox. Inbound replies use the simulator (`INBOUND_TRANSPORT=sim`). The workspace ships with the full Phase 8 demo run already loaded. Open **Demo controls** (top right) to reset, start a run, change speed or fast-forward. Reply classification uses `DEEPSEEK_API_KEY` from the Vercel production environment.
+Deployed on Vercel (project `followup-agent`) with the Neon Postgres database connected through the Vercel integration. On the deployment outbound mail goes through real SMTP (`MAIL_TRANSPORT=smtp`) to an **Ethereal test account**: newly sent mail is delivered to Ethereal and its preview URL is linked from the `email_sent` row in **Activity** (turn on *Show technical details* in Demo controls); no customer receives real email because every seeded contact address is a plus-alias of that test inbox. Inbound replies use the simulator (`INBOUND_TRANSPORT=sim`). The workspace ships with the full Phase 8 demo run already loaded (produced in simulator mode). Open **Demo controls** (top right) to reset, start a run, change speed or fast-forward. Reply classification uses `DEEPSEEK_API_KEY` from the Vercel production environment.
+
+**Interview walkthrough:** [`WALKTHROUGH.md`](WALKTHROUGH.md) — a crisp, showable route through the live demo, architecture, state machine and likely questions.
 
 ![Needs attention](docs/screenshots/needs-attention.png)
 
