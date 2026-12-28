@@ -212,7 +212,7 @@ export function AttentionView({
           </p>
         </div>
       ) : (
-        <div className="grid grid-cols-1 items-start gap-4 xl:grid-cols-2">
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-2">
           {items.map((item) => {
             const isSaysPaid = item.attentionReason === "says_paid";
             const closeConfig = closeActionFor(item.attentionReason);
@@ -223,9 +223,9 @@ export function AttentionView({
               <article
                 key={item.invoiceId}
                 aria-busy={busy !== null}
-                className={`overflow-hidden border border-l-4 border-border bg-card ${accent.card} @container`}
+                className={`flex h-full flex-col overflow-hidden border border-l-4 border-border bg-card ${accent.card} @container`}
               >
-                <div className="grid gap-0 @2xl:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
+                <div className="grid flex-1 gap-0 @2xl:grid-cols-[minmax(0,16rem)_minmax(0,1fr)]">
                   <div
                     className={`flex flex-col gap-4 border-b border-border p-5 @2xl:border-r @2xl:border-b-0 ${accent.panel}`}
                   >
@@ -394,7 +394,7 @@ export function AttentionView({
                       )}
                     </div>
 
-                    <div className="border-t border-border pt-4">
+                    <div className="mt-auto border-t border-border pt-4">
                       <h3 className="text-xs font-semibold tracking-widest text-muted-foreground uppercase">
                         Action
                       </h3>
